@@ -1,0 +1,146 @@
+"""模型客户端：OpenAI 兼容 Chat Completions，统一认证、超时、有界重试与错误映射。
+
+日志只记录任务 ID、阶段、耗时与错误类型；密钥、认证头、完整提示词不进日志。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    AuthenticationError,
+    BadRequestError,
+    InternalServerError,
+    NotFoundError,
+    PermissionDeniedError,
+    RateLimitError,
+)
+
+from .config import ModelConfig
+from .errors import ServiceError
+
+logger = logging.getLogger("continuum.llm")
+
+RETRYABLE_CODES = {"rate_limited", "timeout", "model_unavailable", "invalid_output"}
+
+
+def _map_openai_error(exc: Exception) -> ServiceError:
+    if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
+        return ServiceError("auth_error", "模型服务拒绝了认证或访问请求，请检查 API Key、模型访问权限和服务地址。", 502)
+    if isinstance(exc, NotFoundError):
+        return ServiceError("model_unavailable", "模型标识不存在或服务不可用，请检查模型配置。", 502, retryable=False)
+    if isinstance(exc, BadRequestError):
+        return ServiceError("model_unavailable", "模型服务拒绝了请求，请检查模型配置与接口地址。", 502, retryable=False)
+    if isinstance(exc, RateLimitError):
+        return ServiceError("rate_limited", "模型服务限流，暂时无法完成请求，请稍后重试。", 503, retryable=True)
+    if isinstance(exc, APITimeoutError):
+        return ServiceError("timeout", "模型服务响应超时，请稍后重试。", 504, retryable=True)
+    if isinstance(exc, APIConnectionError):
+        return ServiceError("model_unavailable", "无法连接模型服务，请检查网络与服务地址后重试。", 503, retryable=True)
+    if isinstance(exc, InternalServerError):
+        return ServiceError("model_unavailable", "模型服务暂时故障，请稍后重试。", 503, retryable=True)
+    if isinstance(exc, APIStatusError):
+        if exc.status_code >= 500:
+            return ServiceError("model_unavailable", "模型服务暂时故障，请稍后重试。", 503, retryable=True)
+        return ServiceError("model_unavailable", f"模型服务返回错误（{exc.status_code}）。", 502, retryable=False)
+    return ServiceError("model_unavailable", "模型调用失败，请稍后重试。", 503, retryable=True)
+
+
+def parse_json_content(content: str) -> dict:
+    text = (content or "").strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                data = json.loads(text[start:end + 1])
+            except json.JSONDecodeError:
+                raise ServiceError("invalid_output", "这次没有得到可提交的更新或报告（输出不是合法 JSON）。", 502, retryable=True)
+        else:
+            raise ServiceError("invalid_output", "这次没有得到可提交的更新或报告（输出不是合法 JSON）。", 502, retryable=True)
+    if not isinstance(data, dict):
+        raise ServiceError("invalid_output", "这次没有得到可提交的更新或报告（输出不是 JSON 对象）。", 502, retryable=True)
+    return data
+
+
+class ModelClient:
+    def __init__(self, config: ModelConfig, max_retries: int = 2,
+                 timeout: float = 60.0, client=None):
+        self.config = config
+        self.max_retries = max_retries
+        self.timeout = timeout
+        self._client = client
+        if self._client is None and config.ready:
+            self._client = AsyncOpenAI(
+                base_url=config.base_url, api_key=config.api_key,
+                timeout=timeout, max_retries=0,
+            )
+
+    async def _call(self, messages: list[dict], *, max_tokens: int = 2000,
+                    json_mode: bool = False):
+        kwargs = dict(model=self.config.model, messages=messages,
+                      temperature=0, max_tokens=max_tokens)
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        return await self._client.chat.completions.create(**kwargs)
+
+    async def complete_json(self, system: str, user: str, *,
+                            task_id: str | None = None, max_tokens: int = 2000) -> dict:
+        if not self.config.ready or self._client is None:
+            raise ServiceError("config_missing", "模型配置还未就绪，请补齐 API 地址、API Key 和模型标识后重启后端。", 503)
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": user}]
+        last: ServiceError | None = None
+        for attempt in range(self.max_retries + 1):
+            start = time.monotonic()
+            try:
+                resp = await self._call(messages, max_tokens=max_tokens, json_mode=True)
+                data = parse_json_content(resp.choices[0].message.content or "")
+                logger.info("model ok task=%s attempt=%d ms=%d",
+                            task_id, attempt, int((time.monotonic() - start) * 1000))
+                return data
+            except ServiceError as e:
+                last = e
+            except Exception as exc:  # openai SDK 异常
+                last = _map_openai_error(exc)
+            logger.warning("model fail task=%s attempt=%d code=%s ms=%d",
+                           task_id, attempt, last.code, int((time.monotonic() - start) * 1000))
+            if last.payload.get("retryable", last.code in RETRYABLE_CODES) \
+                    and attempt < self.max_retries:
+                await asyncio.sleep(0.5 * (2 ** attempt))
+                continue
+            raise last
+        raise last  # pragma: no cover
+
+    async def check(self) -> dict:
+        """连接检查：一条简短的真实生成请求。返回脱敏状态。"""
+        status = self.config.public_status()
+        if not self.config.ready or self._client is None:
+            return {**status, "ok": False,
+                    "error": {"code": "config_missing", "message": "模型配置还未就绪"}}
+        start = time.monotonic()
+        try:
+            resp = await self._call(
+                [{"role": "user", "content": "连接检查：请只回复 OK"}], max_tokens=8)
+            text = (resp.choices[0].message.content or "").strip()[:40]
+            return {**status, "ok": True,
+                    "latency_ms": int((time.monotonic() - start) * 1000), "reply": text}
+        except ServiceError as e:
+            return {**status, "ok": False, "error": {"code": e.code, "message": e.message}}
+        except Exception as exc:
+            e = _map_openai_error(exc)
+            msg = e.message
+            if self.config.api_key and self.config.api_key in msg:
+                msg = msg.replace(self.config.api_key, "***")
+            return {**status, "ok": False, "error": {"code": e.code, "message": msg}}

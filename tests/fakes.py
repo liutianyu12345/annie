@@ -1,0 +1,41 @@
+"""可替换的测试模型客户端：脚本化响应，支持故障注入。"""
+from __future__ import annotations
+
+import json
+
+
+class FakeModelClient:
+    """responses 为队列：dict（直接返回）、callable(payload)->dict、Exception（抛出）。
+
+    callable 收到解析后的 user payload（含 current_memories 等），便于按候选 id 构造输出。
+    """
+
+    def __init__(self, responses=None, check_result=None):
+        self.responses = list(responses or [])
+        self.calls = []
+        self.check_result = check_result or {
+            "configured": True, "model": "fake-model", "missing": [], "ok": True}
+        self.config = type("Cfg", (), {
+            "public_status": lambda self_: {"configured": True, "model": "fake-model", "missing": []}
+        })()
+
+    def push(self, response):
+        self.responses.append(response)
+
+    async def complete_json(self, system: str, user: str, *, task_id=None, max_tokens=2000):
+        self.calls.append({"system": system, "user": user, "task_id": task_id})
+        if not self.responses:
+            raise AssertionError("FakeModelClient 没有更多脚本化响应")
+        r = self.responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        if callable(r):
+            payload = json.loads(user)
+            out = r(payload)
+            if hasattr(out, "__await__"):
+                out = await out
+            return out
+        return r
+
+    async def check(self):
+        return self.check_result

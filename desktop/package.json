@@ -1,0 +1,14 @@
+{
+  "name": "continuum-desktop",
+  "version": "0.1.0",
+  "description": "安妮 ANNIE · 本地个人 Agent 助手（Electron 桌面端）",
+  "main": "main.js",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
+  }
+}

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*; img-src 'self' data:;">
+  <title>安妮 ANNIE</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-root">
+    <!-- 通栏窗口菜单：高 40，空白区可拖动，右端预留系统窗控 -->
+    <header class="titlebar" id="titlebar">
+      <button class="tb-btn" data-action="toggle-sidebar" aria-label="切换侧栏" title="切换侧栏">
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" stroke-width="1.3"/></svg>
+      </button>
+      <button class="tb-btn tb-text" data-action="popup-menu" data-menu="app" data-popover>应用</button>
+      <button class="tb-btn tb-text" data-action="popup-menu" data-menu="edit" data-popover>编辑</button>
+      <div class="tb-drag"></div>
+      <div class="tb-winctrl" aria-hidden="true"></div>
+    </header>
+    <div id="backend-banner" class="backend-banner hidden"></div>
+    <div class="workspace">
+      <aside class="sidebar" id="sidebar" aria-label="工作区"></aside>
+      <div id="sidebar-scrim" class="sidebar-scrim hidden" data-action="toggle-sidebar"></div>
+      <main class="main" id="main">
+        <section id="view-chat" class="view"></section>
+        <section id="view-memory" class="view hidden"></section>
+        <section id="view-report" class="view hidden"></section>
+        <section id="view-model" class="view hidden"></section>
+        <section id="view-config" class="view hidden"></section>
+      </main>
+    </div>
+  </div>
+  <div id="toast-root" class="toast-root"></div>
+  <div id="modal-root" class="modal-root hidden"></div>
+  <div id="popover-root" class="popover-root hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

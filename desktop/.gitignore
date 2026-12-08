@@ -1,0 +1,6 @@
+node_modules/
+config.json
+dist/
+out/
+dev-*.png
+dev-*.json

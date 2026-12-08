@@ -1,0 +1,128 @@
+"""本地 OpenAI 兼容 mock 模型服务（仅联调/验收用，端口 8799）。
+
+规则（按请求 payload 判定，模拟真实 Chat Completions 协议）：
+- 认证：Bearer sk-stub-key，否则 401。
+- 资料 Agent（payload 含 observations）：首轮返回 read_notes+read_git_log 工具调用，
+  次轮返回 done 与缺口。
+- 报告草稿（payload 含 pool 与 sections）：按证据池生成带来源 ID 的草稿。
+- 聊天（payload 含 user_message）：
+  * 含「限流演示」：首次 429，其后返回任务提取（用于重试回归）。
+  * 补答（reply_context 非空）且消息含 CSV：返回 focus 更新指向 csv-export。
+  * 其余：noop 回答。
+"""
+from __future__ import annotations
+
+import json
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = 8799
+KEY = "sk-stub-key"
+RATE_COUNT: dict[str, int] = {}
+
+
+def chat_response(payload: dict) -> dict:
+    msg = payload.get("user_message", "")
+    if "限流演示" in msg:
+        n = RATE_COUNT.get(msg, 0) + 1
+        RATE_COUNT[msg] = n
+        if n <= 3:
+            return {"__status": 429}
+        return {"reply_text": "已记录限流演示任务。", "updates": [
+            {"kind": "task", "item_key": "rate-demo", "value": {"title": "限流演示"},
+             "evidence": "限流演示"}]}
+    if payload.get("reply_context") and "CSV" in msg:
+        tasks = {m["item_key"]: m for m in payload.get("current_memories", [])
+                 if m["kind"] == "task"}
+        csv = tasks.get("csv-export")
+        if csv:
+            return {"reply_text": "已将 CSV 导出设为当前优先事项。", "updates": [
+                {"kind": "focus", "value": {"task_id": csv["id"]}, "evidence": "CSV"}]}
+    return {"reply_text": "收到。", "updates": []}
+
+
+def evidence_response(payload: dict) -> dict:
+    if not payload.get("observations"):
+        return {"tool_calls": [{"tool": "read_notes", "args": {}},
+                               {"tool": "read_git_log", "args": {}}], "done": False}
+    gaps = []
+    for o in payload["observations"]:
+        gaps.extend(o["result"].get("gaps", []))
+    return {"done": True, "evidence": [], "gaps": gaps}
+
+
+def draft_response(payload: dict) -> dict:
+    pool = payload.get("pool", [])
+    ids = [e["id"] for e in pool]
+    note_ids = [e["id"] for e in pool if e["type"] == "note"]
+    mem_ids = [e["id"] for e in pool if e["type"] == "memory"]
+    sections = []
+    for title in payload.get("sections", []):
+        if not ids:
+            entries = [{"text": "该时段暂无可核对事项", "source_ids": []}]
+            gap = "范围内没有可核对的笔记、提交或记忆"
+        elif title == "已完成":
+            entries = [{"text": "登录已完成（2026-12-02）。",
+                        "source_ids": (mem_ids or note_ids or ids)[:1]}]
+            gap = None
+        elif title == "下一步":
+            entries = [{"text": "继续推进 CSV 导出。",
+                        "source_ids": (note_ids or ids)[:1]}]
+            gap = None
+        else:
+            entries = [{"text": "该时段暂无可核对事项", "source_ids": []}]
+            gap = None
+        sections.append({"title": title, "entries": entries, "gap_note": gap})
+    return {"summary": "本周完成登录。", "sections": sections}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        if self.path.rstrip("/") != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        auth = self.headers.get("Authorization", "")
+        if auth != f"Bearer {KEY}":
+            body = json.dumps({"error": {"message": "invalid key"}}).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = req["messages"]
+        if len(messages) == 1:
+            # 连接检查：单条 user 消息，返回简短文本
+            out = {"__text": "OK"}
+        else:
+            system = messages[0]["content"]
+            user = json.loads(messages[1]["content"])
+            if "pool" in user and "sections" in user:
+                out = draft_response(user)
+            elif "资料 Agent" in system:
+                out = evidence_response(user)
+            else:
+                out = chat_response(user)
+        status = out.pop("__status", 200)
+        content = out.pop("__text", None)
+        if content is None:
+            content = json.dumps(out, ensure_ascii=False)
+        body = json.dumps({
+            "id": "chatcmpl-stub", "object": "chat.completion",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": content}}],
+        }).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    print(f"mock model server on 127.0.0.1:{PORT}")
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

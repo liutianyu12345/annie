@@ -1,116 +1,143 @@
-# Continuum · 项目记忆与协作 Agent
+<p align="center">
+  <img src="desktop/renderer/assets/annie/annie-mascot.png" alt="" width="120">
+</p>
 
-本地个人 Agent 助手（仓库名建议 `project-continuum`）：跨会话接续个人项目进度，维护可追溯的项目记忆（任务、优先事项、决定、周报偏好），并按周报 Skill 协作取证生成带引用的 Markdown 周报。桌面端品牌为 **安妮 ANNIE**，主题跟随 Windows 深浅模式。
+<h1 align="center">ANNIE · 安妮</h1>
 
-- 模型推理由 API Key 认证的 OpenAI 兼容服务提供；应用运行、记忆存储、资料读取与文件导出全部在本机完成。
-- API Key 只由本地后端读取，不进入桌面渲染进程、模型提示词、日志或报告文件。
-- 模型不可用时，仍可打开项目、浏览与编辑记忆、查看已有周报；需要推理的操作显示失败原因并可按原请求标识重试。
+<p align="center"><i>跨会话接续项目进度，让每一次更新都有来源</i></p>
 
-文档：[需求文档](docs/需求文档.md) · [功能文档](docs/功能文档.md) · [架构文档](docs/架构文档.md) · [项目实施文档](docs/项目实施文档.md) · [评测结果](docs/评测结果.md)
+<p align="center">
+  <a href="#"><img src="https://img.shields.io/badge/source-0.1.0-brightgreen" alt="source 0.1.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-orange" alt="license MIT"></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="python 3.11+"></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/electron-33-9cf" alt="electron 33"></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/platform-Windows-lightgrey" alt="platform Windows"></a>
+</p>
+
+<p align="center">
+  <a href="README.en.md">English</a> ·
+  <a href="#架构">架构</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#本地-api">API</a> ·
+  <a href="#品牌与主题">品牌</a>
+</p>
+
+<p align="center">
+  <a href="#快速开始"><b>运行 ANNIE 0.1.0（Windows x64 · 源码）</b></a> ·
+  <a href="CHANGELOG.md#010---2026-12-08">0.1.0 发布说明</a> ·
+  <a href="CHANGELOG.md">更新日志</a>
+</p>
+
+---
+
+**ANNIE（安妮）** 是一个桌面端的本地优先个人项目 Agent。它由 Electron 原生外壳和运行在**本机**的 FastAPI + LangGraph 服务组成：会话、长期记忆、周报产物都保存在本地 SQLite 与本地输出目录，**不依赖云端账号**。模型推理由你配置的 OpenAI 兼容服务提供；模型不可用时，项目、记忆与已有周报仍完全可用。
+
+它从你**明确说出**的任务、变更、决定与周报偏好中提取结构化更新，将可靠且有原话证据的信息**自动保存为版本化记忆**；对象或意图不明确时保留待澄清卡片、先保存可独立确认的部分，补答后关联原问题关闭。每个版本可追溯到聊天原话或面板操作；重复请求按 `request_id` 复用回执，旧版本提交返回冲突与最新值。周报由主 Agent 加载 Skill、委托资料 Agent 读取项目内笔记与 Git 记录取证，结论附可定位引用，导出为本地 Markdown。API Key 只由本地后端读取，**不进入渲染进程、提示词、日志或报告**。
+
+## 长期记忆 V1
+
+| 能力 | 行为 |
+| --- | --- |
+| 版本化记忆 | 任务 / 优先事项 / 决定 / 周报偏好四类条目；当前值 + 历史版本 + 来源（消息原话 / 面板操作 / 补答回看原问题） |
+| 自动提取 | 仅依据用户明确表达；临时设想保留在当次对话；完成/取消优先事项时同次清空或切换到明确新任务 |
+| 澄清与补答 | 歧义时给出具体问题与已知候选；可独立确认的更新先保存；补答关联原事件并标记 resolved；目标状态变化时刷新追问 |
+| 重放与冲突 | 同请求同输入复用回执；同请求不同输入 409；旧版本提交提示「这条记忆已更新」并保留草稿 |
+| 编辑与归档 | 面板编辑带 `expected_version`；归档追加可追踪版本，历史可回查 |
+| 项目隔离 | 记忆、取证与周报限于当前项目；仅周报偏好支持个人默认作用范围 |
+
+## 周报 Skill 与证据引用
+
+- 对话或周报页指定日期范围，默认本地时区自然周（周一至周日）；提交时结束日 +1 天作为排他上界。
+- 主 Agent 加载 `skills/weekly-report`，委托资料 Agent 通过 `read_notes` / `read_git_log` 取证（根目录限定、日期过滤）。
+- 默认栏目「已完成 / 阻塞 / 下一步」，项目偏好覆盖个人默认；完成日期优先取 `completed_on`，日期不明标「本周记录，完成日期待确认」。
+- 每项结论附来源 ID（证据 / 记忆版本 / 消息），后端校验后原子导出 `exports/<project_id>/<run_id>.md`；五步进度 SSE 可视；失败沿用原运行重试。
 
 ## 架构
 
 ```
-Electron 桌面端 ── HTTP ──> FastAPI 本地后端（127.0.0.1）
-                              ├─ 主 Agent（LangGraph）── 记忆服务 ── SQLite
-                              ├─ 资料 Agent（LangGraph）── read_notes / read_git_log
-                              ├─ Skills 加载器（skills/weekly-report）
-                              ├─ 引用校验 + export_report（Markdown 导出）
-                              └─ 模型客户端（OpenAI 兼容 Chat Completions）
+Electron 桌面端（安妮 ANNIE · 跟随 Windows 深浅主题）
+        │ 本地 HTTP（127.0.0.1）
+        ▼
+FastAPI 本地后端 ── 主 Agent（LangGraph）── 记忆服务 ── SQLite
+        │                ├─ 资料 Agent（LangGraph）── read_notes / read_git_log
+        │                ├─ Skills 加载器（weekly-report）
+        │                ├─ 引用校验 + export_report
+        │                └─ 模型客户端（OpenAI 兼容 Chat Completions）
+        └─ 数据目录 %LOCALAPPDATA%/PersonalAgent（agent.db · exports/）
 ```
-
-数据与报告保存在应用数据目录 `%LOCALAPPDATA%/PersonalAgent/`（`agent.db` 与 `exports/<project_id>/<run_id>.md`），可用 `PERSONAL_AGENT_DATA_DIR` 覆盖。
-
-## 目录结构
 
 | 目录 | 责任 |
 | --- | --- |
-| `backend/` | 项目与会话、数据迁移、记忆服务、模型适配、Agent 编排、文件工具、报告运行 |
-| `desktop/` | Electron 桌面端：项目与聊天、记忆面板、追问卡片、周报任务、模型状态 |
+| `backend/` | 项目与会话、迁移、记忆服务、模型适配、Agent 编排、文件工具、报告运行 |
+| `desktop/` | Electron 桌面端：工作区树、会话、记忆面板、周报、模型状态与配置页 |
 | `skills/weekly-report/` | 周报 Skill 正文与 Markdown 模板 |
-| `tests/` | 数据层、接口、工作流与跨会话验收用例；`run_eval.py` 评测脚本 |
-| `docs/` | 需求、功能、架构、实施文档与评测结果 |
+| `tests/` | 数据层 / 接口 / 工作流 / 跨会话验收、评测与 GUI / 主题 / 对比度 / 整窗验收脚本 |
+| `docs/` | 需求、功能、架构、实施、ANNIE 设计文档与验收记录 |
 
 ## 快速开始
 
-### 1. 后端
-
-需要 Python 3.11+（本机可复用 Anaconda：`G:\anaconda3\python.exe`）。
+需要 Python 3.11+（本机复用 Anaconda 亦可）与 Node.js 18+。
 
 ```powershell
-# 安装依赖（Anaconda 环境已包含全部依赖，可跳过）
+# 1) 后端依赖（Anaconda 环境已含全部依赖时可跳过）
 G:\anaconda3\python.exe -m pip install -r requirements.txt
 
-# 配置模型服务：复制 .env.example 为 .env 并填写
+# 2) 模型配置：复制 .env.example 为 .env 填写三项；或启动后在「模型状态 → 配置服务」页填写保存（自动重启生效）
 Copy-Item .env.example .env
-notepad .env
 
-# 启动（二选一）
+# 3) 启动桌面端（自动拉起后端）；或仅后端
+.\start-desktop.ps1
 .\start-backend.ps1
-# 或
-G:\anaconda3\python.exe -m backend
 ```
-
-后端默认监听 `http://127.0.0.1:8765`，健康检查 `GET /api/health`。
 
 | 环境变量 | 用途 |
 | --- | --- |
-| `PERSONAL_AGENT_BASE_URL` | 模型服务接口前缀（OpenAI 兼容） |
-| `PERSONAL_AGENT_API_KEY` | Bearer 认证密钥（仅后端读取） |
+| `PERSONAL_AGENT_BASE_URL` | OpenAI 兼容接口前缀 |
+| `PERSONAL_AGENT_API_KEY` | Bearer 密钥（仅后端读取） |
 | `PERSONAL_AGENT_MODEL` | 模型标识 |
 | `PERSONAL_AGENT_PORT` | 后端端口，默认 8765 |
 | `PERSONAL_AGENT_DATA_DIR` | 数据目录，默认 `%LOCALAPPDATA%/PersonalAgent` |
-| `PERSONAL_AGENT_PYTHON` | 桌面端启动后端所用的 Python 解释器 |
+| `PERSONAL_AGENT_PYTHON` | 桌面端启动后端所用解释器（亦可在 `desktop/config.json` 配置） |
 
-未配置模型时应用仍可运行：模型状态页显示「模型配置还未就绪」，本地记忆与已有报告不受影响。
+未配置模型时应用仍可运行：模型状态显示「未就绪」，聊天/周报给出失败原因与重试入口（预期降级）。
 
-### 2. 桌面端
+## 本地 API
 
-需要 Node.js 18+。
-
-```powershell
-cd desktop
-$env:ELECTRON_MIRROR='https://npmmirror.com/mirrors/electron/'
-npm install --registry=https://registry.npmmirror.com
-npm start
-# 或直接：..\start-desktop.ps1
-```
-
-桌面端会自动拉起本地后端（Python 解析顺序：`PERSONAL_AGENT_PYTHON` → `desktop/config.json` 的 `pythonPath` → `python`），退出时结束后端进程。
-
-## 测试与评测
-
-```powershell
-G:\anaconda3\python.exe -m pytest tests/          # 单元/接口/工作流测试（55 例）
-G:\anaconda3\python.exe tests/run_eval.py         # 23 组评测样例 → docs/评测结果.md
-```
-
-验收对照（详见[评测结果](docs/评测结果.md)）：
-
-| 验收 | 覆盖 |
+| 操作 | 接口 |
 | --- | --- |
-| AC-01 跨会话与重启 | 数据层跨会话测试、E01–E05 |
-| AC-02 歧义与补答 | 澄清补答测试、E10–E12 |
-| AC-03 重放与版本冲突 | 重放/冲突测试、E13–E16 |
-| AC-04 周报与引用 | 报告流程测试、E18–E21 |
-| AC-05 模型故障提示 | 故障注入测试、E22–E23 |
-| AC-06 项目隔离 | 隔离测试、E17–E18 |
+| 项目与会话 | `GET/POST /api/projects`、`GET/POST /api/projects/{id}/threads` |
+| 聊天与补答 | `GET/POST /api/threads/{id}/messages`（`request_id`、`reply_to_event_id`） |
+| 记忆与来源 | `GET /api/projects/{id}/memories`、`GET /api/memories/{id}/versions`、`GET /api/messages/{id}` |
+| 编辑与归档 | `PATCH /api/memories/{id}`（`expected_version`，冲突返回当前版本） |
+| 报告运行 | `POST /api/projects/{id}/reports`、`GET /api/runs/{id}`、`GET /api/runs/{id}/events`（SSE）、`GET /api/runs/{id}/file` |
+| 模型 | `GET /api/model/status`、`POST /api/model/check` |
 
-评测使用可替换测试客户端（脚本化模型输出）度量编排与校验链路；真实模型联调请在 `.env` 配置服务后，在模型状态页执行连接检查并按演示顺序验证。
+## 品牌与主题
 
-## 演示顺序
+- 品牌「安妮 ANNIE」：窗口 / 启动窗 / 菜单 / 侧栏 / 回复头像 / 欢迎字标统一；mascot 与 wordmark 见 `desktop/renderer/assets/annie/`。
+- 主题跟随 Windows 应用模式（`nativeTheme.themeSource='system'`），浅色雾紫 / 深色近黑紫两套语义变量；切换保留草稿、选中、滚动与抽屉。
+- 桌面快捷方式「安妮 ANNIE」绑定九尺寸 ICO（`desktop/assets/annie-shortcut.ico`），目标 `start-desktop.ps1`。
+- 模型配置页凭据经主进程 IPC 写入 `.env`：渲染进程不回读明文、仅显脱敏；保存自动重启后端。
 
-1. 同一项目两段会话更正优先事项（会话 A「先做登录」→ 会话 B「接下来先做 CSV 导出」）。
-2. 打开记忆面板查看来源与历史版本（含原话定位）。
-3. 处理一项有歧义的变更（「登录完成了，接下来做导出」→ 追问 CSV/PDF → 补答），展示已确认事项先保存。
-4. 触发周报 Skill：查看资料 Agent 证据、五步进度与导出的 Markdown 文件。
+## 测试与验收
+
+```powershell
+G:\anaconda3\python.exe -m pytest tests/          # 单元/接口/工作流：55 通过
+G:\anaconda3\python.exe tests/run_eval.py         # 23 组评测 → docs/评测结果.md
+G:\anaconda3\python.exe tests/gui_regression.py   # 8 步 GUI 业务回归（mock 模型 HTTP 链路）
+G:\anaconda3\python.exe tests/verify_layout.py    # ANNIE 布局锚点
+G:\anaconda3\python.exe tests/theme_check.py      # 主题切换状态保留
+G:\anaconda3\python.exe tests/contrast_check.py   # WCAG 对比度
+```
+
+验收对照 AC-01~AC-06 与实测结果见 [评测结果](docs/评测结果.md)、[改版验收记录](docs/改版验收记录.md)、[ANNIE 验收记录](docs/ANNIE验收记录.md)。
 
 ## 安全说明
 
-- FastAPI 仅绑定回环地址；文件读取受所选项目目录约束（路径解析后校验）。
-- 日志只记录任务 ID、阶段、耗时与错误类型；密钥、认证头、完整提示词与原始资料正文不进入日志。
-- 报告导出使用同目录临时文件原子提交；重复请求按 `request_id` 复用已有结果。
-- 模型配置页凭据经主进程 IPC 写入 `.env`，渲染进程不回读明文；`.env` 与 `desktop/config.json` 不入库。
+- FastAPI 仅绑定回环地址；文件读取受项目根目录约束（解析后校验）。
+- 日志只记任务 ID、阶段、耗时与错误类型；密钥、认证头、完整提示词与原始资料正文不入日志。
+- 导出同目录临时文件原子提交；重复请求按 `request_id` 复用结果。
+- `.env` 与 `desktop/config.json` 不入库。
 
 ## 许可证
 

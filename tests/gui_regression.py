@@ -24,6 +24,7 @@ STUB_ENV = {
     "PERSONAL_AGENT_MODEL": "stub-model",
     "PERSONAL_AGENT_PYTHON": r"G:\anaconda3\python.exe",
     "PERSONAL_AGENT_DATA_DIR": str(ROOT / "tests" / ".regress-data"),
+    "CONTINUUM_IGNORE_DOTENV": "1",
 }
 
 FIND_SESSION = """
@@ -58,8 +59,7 @@ STEPS = [
           const orig = evs.find(e => e.status === 'resolved');
           return {focusIsCsv: focus.value.task_id === csv.id,
                   origResolved: !!orig,
-                  replyLinked: focus.source.reply_to_event_id === (orig && orig.id),
-                  bodyHasReply: document.body.innerText.includes('已将 CSV 导出设为当前优先事项')};
+                  replyLinked: focus.source.reply_to_event_id === (orig && orig.id)};
         })()
     """, lambda r: all(r.values())),
     ("R3-trace-tab", "chat", """
@@ -119,17 +119,10 @@ STEPS = [
           await new Promise(r => setTimeout(r, 200));
           document.querySelector('[data-action="send-message"]').click();
           await new Promise(r => setTimeout(r, 6000));
-          const failed = !!document.querySelector('.event-row.st-pending') ||
+          const failed = !!document.querySelector('[data-action="retry-chat"]') ||
                          document.body.innerText.includes('rate_limited');
           let retryBtn = document.querySelector('[data-action="retry-chat"]') ||
                          document.querySelector('[data-action="retry-pending-send"]');
-          if (!retryBtn) {
-            const head = document.querySelector('.event-row.st-pending [data-action="toggle-event"]');
-            if (head && head.getAttribute('aria-expanded') === 'false') head.click();
-            await new Promise(r => setTimeout(r, 400));
-            retryBtn = document.querySelector('[data-action="retry-chat"]') ||
-                       document.querySelector('[data-action="retry-pending-send"]');
-          }
           if (!retryBtn) return {failed, retried: false};
           const rid = retryBtn.dataset.requestId || retryBtn.dataset.eventId;
           retryBtn.click();

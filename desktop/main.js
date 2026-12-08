@@ -82,8 +82,14 @@ function resolvePort(config) {
 }
 
 /** 读取 .env 原始行与键值（保留注释与无关行，供合并写回）。 */
+function envFilePath() {
+  return app.isPackaged
+    ? path.join(app.getPath('userData'), '.env')
+    : path.join(APP_ROOT, '.env');
+}
+
 function readEnvFile() {
-  const file = path.join(APP_ROOT, '.env');
+  const file = envFilePath();
   const lines = [];
   const map = {};
   try {
@@ -111,6 +117,8 @@ function readEnvFile() {
 }
 
 function loadDotEnv() {
+  // dev-only：回归测试隔离，避免消耗真实 .env 凭据
+  if (process.env.CONTINUUM_IGNORE_DOTENV) return {};
   const { map } = readEnvFile();
   const out = {};
   for (const key of ENV_KEYS) if (map[key]) out[key] = map[key];
@@ -173,13 +181,13 @@ function checkDependencies(python) {
   return true;
 }
 
-function startBackend(python, port, envFromFile) {
+function startBackend(launcher, port, envFromFile) {
   const childEnv = Object.assign({}, process.env, envFromFile, {
     PERSONAL_AGENT_PORT: String(port),
   });
   delete childEnv.__CONTINUUM_KEY_FOR_REDACT;
-  const child = spawn(python, ['-m', 'backend'], {
-    cwd: APP_ROOT,
+  const child = spawn(launcher.cmd, launcher.args, {
+    cwd: launcher.cwd,
     env: childEnv,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -189,7 +197,7 @@ function startBackend(python, port, envFromFile) {
   child.on('error', (err) => {
     if (quitting || restarting) return;
     backendExited = true;
-    dialog.showErrorBox('后端启动失败', `无法启动后端进程：${err.message}\n解释器：${python}`);
+    dialog.showErrorBox('后端启动失败', `无法启动后端进程：${err.message}\n启动器：${launcher.cmd}`);
     app.quit();
   });
   child.on('exit', (code, signal) => {
@@ -400,13 +408,25 @@ function setupScreenshotHook(win) {
   const evalResult2Path = process.env.CONTINUUM_EVAL_RESULT2 || '';
   const shot2Path = process.env.CONTINUUM_SCREENSHOT2 || '';
   const capture = async (target) => {
-    try {
-      const image = await win.webContents.capturePage();
-      fs.writeFileSync(target, image.toPNG());
-      console.log('screenshot saved:', target);
-    } catch (err) {
-      console.error('screenshot failed:', err.message);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        if (!win.isDestroyed() && !win.isVisible()) win.show();
+        await win.webContents.executeJavaScript(
+          "new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true)
+          .catch(() => {});
+        const image = await win.webContents.capturePage();
+        const png = image.toPNG();
+        if (png && png.length > 1000) {
+          fs.writeFileSync(target, png);
+          console.log('screenshot saved:', target);
+          return;
+        }
+      } catch (err) {
+        console.error('screenshot failed:', err.message);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
     }
+    console.error('screenshot empty after retries:', target);
   };
   win.webContents.once('did-finish-load', () => {
     win.webContents.executeJavaScript("document.body.classList.add('continuum-capture')", true)
@@ -505,7 +525,7 @@ function registerIpc() {
         return line;
       });
       for (const [k, v] of Object.entries(updates)) if (!seen.has(k)) outLines.push(`${k}=${v}`);
-      fs.writeFileSync(path.join(APP_ROOT, '.env'), outLines.join('\r\n') + '\r\n', 'utf8');
+      fs.writeFileSync(envFilePath(), outLines.join('\r\n') + '\r\n', 'utf8');
       const res = await restartBackend();
       const masked = maskKey(currentModelEnv().api_key);
       return res.ok ? { ok: true, masked } : { ok: false, error: res.error, masked };
@@ -543,19 +563,27 @@ function buildMenu() {
 
 async function bootstrap() {
   const config = loadConfig();
-  const python = resolvePython(config);
   const port = resolvePort(config);
   const envFromFile = loadDotEnv();
   // 仅用于诊断输出脱敏，不进入子进程环境。
   process.env.__CONTINUUM_KEY_FOR_REDACT = envFromFile.PERSONAL_AGENT_API_KEY || '';
 
   createSplash();
-  if (!checkDependencies(python)) {
-    closeSplash();
-    app.quit();
-    return;
+  let launcher;
+  if (app.isPackaged) {
+    // 安装包内置自包含后端 exe（PyInstaller onedir）
+    const exe = path.join(process.resourcesPath, 'backend', 'continuum-backend.exe');
+    launcher = { cmd: exe, args: [], cwd: path.dirname(exe) };
+  } else {
+    const python = resolvePython(config);
+    if (!checkDependencies(python)) {
+      closeSplash();
+      app.quit();
+      return;
+    }
+    launcher = { cmd: python, args: ['-m', 'backend'], cwd: APP_ROOT };
   }
-  backendChild = startBackend(python, port, envFromFile);
+  backendChild = startBackend(launcher, port, envFromFile);
   backendUrl = `http://127.0.0.1:${port}`;
   try {
     await pollHealth(port, 30000);

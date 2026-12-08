@@ -11,6 +11,9 @@ const MASCOT = 'assets/annie/annie-mascot.png';
 const WORDMARK = 'assets/annie/annie-wordmark.png';
 
 const KIND_ZH = { task: '任务', focus: '优先事项', decision: '决定', report_preference: '周报偏好' };
+const DIMENSION_ZH = { preference: '偏好', habit: '习惯', goal: '目标', fact: '事实', experience: '经历' };
+const ROLE_ZH = { reply: '回复', judge: '提取', report_evidence: '取证', report_draft: '草稿' };
+const CALL_ROLE_ZH = { reply: '回复', judge: '提取', report_evidence: '取证', report_draft: '草稿', check: '检查' };
 const TASK_STATUS_ZH = { todo: '待办', doing: '进行中', blocked: '阻塞', done: '已完成', cancelled: '已取消' };
 const RUN_STATUS_ZH = { queued: '排队中', running: '运行中', succeeded: '已成功', failed: '失败' };
 const STEP_STATUS_ZH = { pending: '等待中', running: '进行中', succeeded: '已完成', failed: '失败' };
@@ -227,6 +230,24 @@ const state = {
   configSaving: false,
   configSaveError: '',
   configDraft: null, // 保存失败时保留用户填写的 base/model（key 不清空回显）
+  // ---- V2：轮次/审核/画像/providers/计量/设置 ----
+  turns: [],
+  threadStats: null,
+  providers: null, // 公开列表（仅掩码，绝不存明文/密文）
+  providersError: '',
+  activeModel: null, // {provider_id, model_id}
+  roles: {},
+  templates: {},
+  settings: { review_mode: 'auto', extraction_mode: 'async' },
+  reviewItems: [],
+  reviewPending: 0,
+  profileClaims: [],
+  memTab: 'items', // items | review | profile
+  contextMonitor: null, // {injected, not_recalled}
+  usage: { day: [], model: [], calls: [], prices: {}, loaded: false, showCalls: false, from: '', to: '' },
+  providerForm: null, // 编辑中的 provider 表单（api_key 瞬态）
+  onboarding: null, // 首启引导表单
+  onboardingDismissed: false,
   editing: null, // {item, expectedVersion, requestId, conflict}
   backendAlive: true,
   backendRestarting: false,
@@ -430,6 +451,7 @@ async function selectProject(pid) {
   state.expandedEvents.clear(); state.collapsedEvents.clear(); state.traceExpanded.clear();
   state.followBottom = true; state.chatScrollTop = null;
   closeRunStream();
+  closeThreadStream();
   renderSidebar();
   loadRunningReports();
   if (state.view === 'chat') { await loadThreads(); renderChat(); }
@@ -456,7 +478,10 @@ async function selectThread(tid) {
   state.chatScrollTop = null;
   state.expandedEvents.clear();
   state.collapsedEvents.clear();
+  state.contextMonitor = null;
+  closeThreadStream();
   await refreshThread();
+  openThreadStream(tid);
 }
 
 /* 聊天回执与优先事项摘要需要任务标题：惰性缓存当前项目记忆。 */
@@ -482,7 +507,9 @@ async function refreshThread() {
   const data = await api(`/api/threads/${state.threadId}/messages`);
   state.messages = data.messages || [];
   state.events = data.events || [];
+  state.turns = data.turns || [];
   ensureMemoriesCache();
+  loadThreadStats();
   // 清理已终态的聊天待处理请求
   for (const [rid, p] of Array.from(pendingRequests.entries())) {
     if (p.kind !== 'chat') continue;
@@ -490,6 +517,95 @@ async function refreshThread() {
     if (ev && ev.status !== 'pending') pendingRequests.delete(rid);
   }
   renderChat();
+}
+
+async function loadThreadStats() {
+  if (!state.threadId) { state.threadStats = null; return; }
+  const tid = state.threadId;
+  try {
+    const stats = await api(`/api/threads/${tid}/stats`);
+    if (state.threadId === tid) { state.threadStats = stats; if (state.view === 'chat') renderChat(); }
+  } catch (_) { state.threadStats = null; }
+}
+
+function turnForEvent(eventId) {
+  return state.turns.find((t) => t.event_id === eventId) || null;
+}
+
+function usageForMessage(messageId) {
+  const turn = state.turns.find((t) => t.reply_message_id === messageId);
+  return turn ? turn.usage : null;
+}
+
+// ---------- 会话 SSE（judge/澄清/审核计数异步推送；断线回退轮询） ----------
+
+let threadStream = null;
+let threadPollTimer = null;
+
+function closeThreadStream() {
+  if (threadStream) { threadStream.close(); threadStream = null; }
+  if (threadPollTimer) { clearTimeout(threadPollTimer); threadPollTimer = null; }
+}
+
+function openThreadStream(threadId) {
+  closeThreadStream();
+  if (!threadId) return;
+  threadStream = new EventSource(`${BASE}/api/threads/${threadId}/events`);
+  const onJudge = (payload) => {
+    if (typeof payload.review_pending === 'number') {
+      state.reviewPending = payload.review_pending;
+      renderSidebar();
+      if (state.view === 'memory' && state.memTab === 'review') loadReview();
+    }
+    if (payload.applied || payload.profile) state.memories = null; // 摘要/详情需刷新
+    if (state.threadId === threadId) refreshThread().catch(() => {});
+    if (state.detailsOpen) loadContextMonitor();
+  };
+  threadStream.addEventListener('snapshot', (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (typeof d.review_pending === 'number') { state.reviewPending = d.review_pending; renderSidebar(); }
+    } catch (_) { /* 忽略 */ }
+  });
+  threadStream.addEventListener('replied', () => {
+    if (state.threadId === threadId) refreshThread().catch(() => {});
+  });
+  threadStream.addEventListener('judging', () => {
+    if (state.threadId === threadId) refreshThread().catch(() => {});
+  });
+  threadStream.addEventListener('judged', (e) => {
+    try { onJudge(JSON.parse(e.data)); } catch (_) { /* 忽略 */ }
+  });
+  threadStream.addEventListener('judge_failed', (e) => {
+    let d = {};
+    try { d = JSON.parse(e.data); } catch (_) { /* 忽略 */ }
+    toast(`记忆提取失败：${errorText(d.error)}。回复不受影响，可重试提取。`, 'error');
+    if (state.threadId === threadId) refreshThread().catch(() => {});
+  });
+  threadStream.addEventListener('review', (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (typeof d.pending === 'number') { state.reviewPending = d.pending; renderSidebar(); }
+    } catch (_) { /* 忽略 */ }
+  });
+  threadStream.onerror = () => {
+    closeThreadStream();
+    if (state.threadId === threadId) scheduleThreadPoll(threadId);
+  };
+}
+
+function scheduleThreadPoll(threadId) {
+  threadPollTimer = setTimeout(async () => {
+    threadPollTimer = null;
+    if (state.threadId !== threadId) return;
+    try {
+      await refreshThread();
+      const r = await api('/api/review?status=pending');
+      state.reviewPending = r.pending || 0;
+      renderSidebar();
+    } catch (_) { /* 继续轮询 */ }
+    if (state.threadId === threadId) scheduleThreadPoll(threadId);
+  }, 2000);
 }
 
 async function createThread() {
@@ -655,6 +771,7 @@ async function sendChat(content, { replyToEventId = null, requestId = null } = {
     }
     if (Array.isArray(result.applied) && result.applied.length) state.memories = null; // 写入后缓存失效
     if (state.threadId === tid) await refreshThread();
+    openThreadStream(tid);
     await loadThreads().catch(() => {});
   } catch (err) {
     if (err instanceof ApiError) {
@@ -1139,14 +1256,19 @@ function switchView(view) {
   state.view = view;
   document.querySelectorAll('[data-nav-view]').forEach((b) =>
     b.classList.toggle('active', b.dataset.navView === view));
-  ['chat', 'memory', 'report', 'model', 'config'].forEach((v) => {
+  ['chat', 'memory', 'report', 'model', 'config', 'usage'].forEach((v) => {
     document.getElementById(`view-${v}`).classList.toggle('hidden', v !== view);
   });
   renderCurrentView();
-  if (view === 'memory' && state.projectId) loadMemories().catch(handleApiError);
+  if (view === 'memory' && state.projectId) {
+    loadMemories().catch(handleApiError);
+    loadReview();
+    loadProfile();
+  }
   if (view === 'report' && state.projectId) loadRuns().catch(handleApiError);
-  if (view === 'model') { loadModelStatus().catch(handleApiError); loadModelConfig(); }
-  if (view === 'config') loadModelConfig();
+  if (view === 'model') { loadModelStatus().catch(handleApiError); loadProviders(); }
+  if (view === 'config') loadProviders();
+  if (view === 'usage') loadUsage();
 }
 
 function renderCurrentView() {
@@ -1155,6 +1277,7 @@ function renderCurrentView() {
   else if (state.view === 'memory') renderMemory();
   else if (state.view === 'report') renderReport();
   else if (state.view === 'config') renderConfig();
+  else if (state.view === 'usage') renderUsage();
   else renderModel();
 }
 
@@ -1208,8 +1331,9 @@ function renderSidebar() {
     <div class="brand"><img src="${MASCOT}" alt=""><span class="brand-name">安妮 ANNIE</span></div>
     <button class="new-thread-btn" data-action="new-thread" ${state.projectId ? '' : 'disabled'}>${icon('plus', 15)} 新会话</button>
     <nav class="side-nav" aria-label="功能导航">
-      <button class="side-nav-item ${state.view === 'memory' ? 'active' : ''}" data-action="nav" data-view="memory" data-nav-view="memory">${icon('db', 15)} 项目记忆</button>
+      <button class="side-nav-item ${state.view === 'memory' ? 'active' : ''}" data-action="nav" data-view="memory" data-nav-view="memory">${icon('db', 15)} 项目记忆${state.reviewPending ? `<span class="badge amber nav-badge">${state.reviewPending}</span>` : ''}</button>
       <button class="side-nav-item ${state.view === 'report' ? 'active' : ''}" data-action="nav" data-view="report" data-nav-view="report">${icon('doc', 15)} 周报任务</button>
+      <button class="side-nav-item ${state.view === 'usage' ? 'active' : ''}" data-action="more-menu" data-popover data-nav-view="usage">${icon('dots', 15)} 更多</button>
     </nav>
     <div class="ws-head"><span class="ws-title">工作区</span>
       <button class="ws-icon-btn ${state.wsSearchOpen ? 'active' : ''}" data-action="ws-search-toggle" aria-label="搜索项目与会话" title="搜索">${icon('search', 14)}</button>
@@ -1234,6 +1358,9 @@ function renderSidebar() {
 
 function sessionTitle() {
   if (!state.threadId) return currentProject() ? '开始新会话' : '欢迎使用安妮 ANNIE';
+  // 会话标题＝首条用户消息（空则「会话 #id」）
+  const firstUser = state.messages.find((m) => m.role === 'user');
+  if (firstUser && firstUser.content) return firstUser.content;
   const t = state.threads.find((x) => x.id === state.threadId);
   return t && t.preview ? t.preview : `会话 #${state.threadId}`;
 }
@@ -1270,6 +1397,10 @@ function renderChat() {
   const follow = state.followBottom;
   const title = sessionTitle();
   const sendEnabled = !!p && !state.sending && !!state.composerDraft.trim();
+  if (needsOnboarding() || state.providersError) {
+    root.innerHTML = `<div class="onboard-overlay">${onboardingHtml()}</div>`;
+    return;
+  }
   if (!state.projects.length) {
     root.innerHTML = `
       <div class="welcome">
@@ -1282,7 +1413,8 @@ function renderChat() {
   root.innerHTML = `
     <div class="chat-page" id="chat-page">
       <div class="chat-head">
-        <div class="chat-path"><span>工作区</span><span class="sep">/</span><span>${esc(p ? p.name : '未选择项目')}</span></div>
+        <div class="chat-path"><span>工作区</span><span class="sep">/</span><span>${esc(p ? p.name : '未选择项目')}</span>
+          ${state.threadStats && state.threadStats.calls ? `<span class="sep">·</span><span>会话 ${esc(state.threadStats.total_tokens)} tok</span>` : ''}</div>
         <div class="chat-title-row">
           <h1 class="chat-title" title="${esc(title)}">${esc(title)}</h1>
           <button class="details-btn ${state.detailsOpen ? 'active' : ''}" data-action="toggle-details" id="details-toggle" aria-label="项目详情" title="项目详情">项目详情›</button>
@@ -1302,6 +1434,7 @@ function renderChat() {
               ${p ? '' : 'disabled'}>${esc(state.composerDraft)}</textarea>
             <div class="composer-bar">
               <button class="plus-btn" data-action="plus-menu" data-popover aria-label="工具菜单" title="工具菜单">＋</button>
+              <button class="model-picker" data-action="picker-open" data-popover aria-label="选择模型" title="选择模型">${icon('target', 13)}<span class="m-name">${esc(activeModelLabel())}</span>${icon('chevdown', 12)}</button>
               <span class="kbd-hint">Enter 发送 · Shift+Enter 换行</span>
               <button class="send-btn" data-action="send-message" aria-label="发送" ${sendEnabled ? '' : 'disabled'}>发送 ${icon('send', 14)}</button>
             </div>
@@ -1377,6 +1510,7 @@ function renderMessages() {
           <div class="msg-actions">
             <button class="msg-action-btn" data-action="copy-message" data-message-id="${esc(m.id)}" aria-label="复制回复" title="复制">${icon('copy', 14)}</button>
             ${ev ? `<button class="link-btn" data-action="msg-source" data-event-id="${esc(ev.id)}">来源</button>` : ''}
+            ${usageHtmlFor(m.id)}
           </div>
         </div>`;
       if (ev) html += eventRowHtml(ev);
@@ -1397,6 +1531,20 @@ function renderMessages() {
   return html;
 }
 
+function usageHtmlFor(messageId) {
+  const u = usageForMessage(messageId);
+  if (!u) return '';
+  if (!u.usage_reported) return '<span class="msg-usage muted">用量未报告</span>';
+  return `<span class="msg-usage muted">用量 ${esc(u.total_tokens)} tok · ${esc(u.seconds)}s</span>`;
+}
+
+function activeModelLabel() {
+  const a = state.activeModel;
+  if (!a || !a.provider_id) return '未配置模型';
+  const p = (state.providers || []).find((x) => x.id === a.provider_id);
+  return `${p ? p.name : a.provider_id} / ${a.model_id}`;
+}
+
 function eventSummary(ev) {
   const result = ev.result || {};
   switch (ev.status) {
@@ -1407,7 +1555,12 @@ function eventSummary(ev) {
     case 'noop': return '本次没有记忆变更';
     case 'needs_clarification': return (result.clarification && result.clarification.question) || '需要进一步确认';
     case 'resolved': return `已解决${result.clarification && result.clarification.question ? `：${result.clarification.question}` : ''}`;
-    case 'pending': return result.last_error ? errorText(result.last_error) : '这次请求尚未完成';
+    case 'pending': {
+      const turn = turnForEvent(ev.id);
+      if (turn && turn.status === 'failed' && turn.reply_message_id) return '记忆提取失败（回复不受影响）';
+      if (turn && (turn.status === 'judging' || turn.status === 'replied')) return '记忆提取中…';
+      return result.last_error ? errorText(result.last_error) : '这次请求尚未完成';
+    }
     case 'conflict': return '这条记忆已更新';
     default: return EVENT_STATUS_ZH[ev.status] || ev.status;
   }
@@ -1418,7 +1571,11 @@ function eventIconInfo(ev) {
     case 'applied': case 'resolved': return { cls: 'ok', glyph: '✓' };
     case 'needs_clarification': return { cls: 'warn', glyph: '?' };
     case 'conflict': return { cls: 'warn', glyph: '⚠' };
-    case 'pending': return { cls: 'err', glyph: '!' };
+    case 'pending': {
+      const turn = turnForEvent(ev.id);
+      if (turn && (turn.status === 'judging' || turn.status === 'replied')) return { cls: 'mute', glyph: '…' };
+      return { cls: 'err', glyph: '!' };
+    }
     default: return { cls: 'mute', glyph: '–' };
   }
 }
@@ -1474,9 +1631,18 @@ function eventBodyHtml(ev) {
   } else if (ev.status === 'resolved') {
     html += `<div class="resolved-note">✓ 已解决${result.resolved_by_event_id ? '（已补答）' : ''}</div>`;
   } else if (ev.status === 'pending') {
-    const err = result.last_error;
-    html += `<div class="error-note">${esc(err ? (err.message || errorText(err)) : '可重试原请求。')}${err && err.code ? `（${esc(err.code)}）` : ''}</div>
-      <button class="btn small" data-action="retry-chat" data-event-id="${esc(ev.id)}" ${state.sending ? 'disabled' : ''}>重试（沿用原请求）</button>`;
+    const turn = turnForEvent(ev.id);
+    if (turn && turn.status === 'failed' && turn.reply_message_id) {
+      const err = result.last_error;
+      html += `<div class="error-note">记忆提取失败${err ? `：${esc(err.message || errorText(err))}` : ''}。回复不受影响，可重试提取。</div>
+        <button class="btn small" data-action="retry-extraction" data-event-id="${esc(ev.id)}">重试提取</button>`;
+    } else if (turn && (turn.status === 'judging' || turn.status === 'replied')) {
+      html += '<div class="small-text muted">记忆提取中…（后台 judge 完成后自动出现回执或澄清卡）</div>';
+    } else {
+      const err = result.last_error;
+      html += `<div class="error-note">${esc(err ? (err.message || errorText(err)) : '可重试原请求。')}${err && err.code ? `（${esc(err.code)}）` : ''}</div>
+        <button class="btn small" data-action="retry-chat" data-event-id="${esc(ev.id)}" ${state.sending ? 'disabled' : ''}>重试（沿用原请求）</button>`;
+    }
   } else if (ev.status === 'conflict') {
     const c = result.conflict || {};
     html += `<div class="conflict-note"><strong>这条记忆已更新</strong>（当前 v${esc(c.current_version)}）：${esc(valueSummary(c.kind, c.current_value))}</div>
@@ -1570,7 +1736,33 @@ function drawerHtml() {
         <div class="drawer-item">${esc((ev.result && ev.result.clarification && ev.result.clarification.question) || '需要进一步确认')}
           <div style="margin-top:6px"><button class="link-btn" data-action="locate-event" data-event-id="${esc(ev.id)}">定位到对话</button></div>
         </div>`).join('') : '<div class="drawer-item muted">没有待澄清事项。</div>'}
+    </div>
+    <div class="drawer-section"><h4>上下文监控</h4>
+      ${state.contextMonitor ? `
+        <div class="small-text muted" style="margin-bottom:6px">本轮注入 ${state.contextMonitor.injected.length} 条</div>
+        ${state.contextMonitor.injected.map((c) => `<div class="drawer-item">${esc(c.text)}
+          <div class="muted" style="margin-top:4px">${esc(DIMENSION_ZH[c.dimension] || c.dimension)} · 强度 ${esc(c.strength)}
+            ${c.source_message_id ? `<button class="link-btn" data-action="goto-source-message" data-message-id="${esc(c.source_message_id)}">来源</button>` : ''}</div></div>`).join('') || '<div class="drawer-item muted">本轮无注入。</div>'}
+        <div class="small-text muted" style="margin:8px 0 6px">未召回 ${state.contextMonitor.not_recalled.length} 条</div>
+        ${state.contextMonitor.not_recalled.map((c) => `<div class="drawer-item muted">${esc(c.text)}
+          <div class="muted" style="margin-top:4px">${esc(c.reason)}</div></div>`).join('') || '<div class="drawer-item muted">无。</div>'}
+        <div style="margin-top:6px"><button class="link-btn" data-action="ctx-refresh">刷新</button></div>`
+        : '<div class="drawer-item muted">加载中… <button class="link-btn" data-action="ctx-refresh">刷新</button></div>'}
     </div>`;
+}
+
+async function loadContextMonitor() {
+  if (!state.threadId) { state.contextMonitor = null; return; }
+  const tid = state.threadId;
+  const lastUser = [...state.messages].reverse().find((m) => m.role === 'user');
+  const query = lastUser ? lastUser.content : '';
+  try {
+    const data = await api(`/api/profile/context?thread_id=${tid}&query=${encodeURIComponent(query)}`);
+    if (state.threadId === tid) {
+      state.contextMonitor = data;
+      if (state.detailsOpen && state.view === 'chat') renderChat();
+    }
+  } catch (_) { state.contextMonitor = null; }
 }
 
 function locateEvent(eventId) {
@@ -1594,7 +1786,20 @@ function renderMemory() {
   const root = document.getElementById('view-memory');
   const p = currentProject();
   if (!p) { root.innerHTML = '<div class="empty-tip">请先在左侧工作区添加项目。</div>'; return; }
-  if (!state.memories) { root.innerHTML = '<div class="empty-tip">正在加载记忆…</div>'; return; }
+  const head = `<div class="page-head"><h2>项目记忆</h2><span class="muted">当前项目：${esc(p.name)}</span>
+    <span class="spacer"></span><button class="btn small" data-action="mem-refresh">刷新</button></div>
+    <div class="mem-tabs" role="tablist">
+      <button class="tab ${state.memTab === 'items' ? 'active' : ''}" data-action="mem-tab" data-tab="items" role="tab" aria-selected="${state.memTab === 'items'}">记忆</button>
+      <button class="tab ${state.memTab === 'review' ? 'active' : ''}" data-action="mem-tab" data-tab="review" role="tab" aria-selected="${state.memTab === 'review'}">待审${state.reviewPending ? `<span class="tab-count">${state.reviewPending}</span>` : ''}</button>
+      <button class="tab ${state.memTab === 'profile' ? 'active' : ''}" data-action="mem-tab" data-tab="profile" role="tab" aria-selected="${state.memTab === 'profile'}">画像</button>
+    </div>`;
+  const body = state.memTab === 'review' ? renderReviewTab()
+    : state.memTab === 'profile' ? renderProfileTab() : renderMemoryItems();
+  root.innerHTML = head + `<div class="page-scroll"><div class="page-col">${body}</div></div>`;
+}
+
+function renderMemoryItems() {
+  if (!state.memories) return '<div class="empty-tip">正在加载记忆…</div>';
   const { items, personal_report_preference: personal, effective_report_preference: effective } = state.memories;
   const prefScope = effective ? (effective.project_id == null ? '个人默认' : '项目设置') : '默认栏目';
   const prefSummary = effective ? valueSummary('report_preference', effective.value) : '已完成、阻塞、下一步（系统默认）';
@@ -1623,10 +1828,7 @@ function renderMemory() {
         <button class="btn small danger" data-action="mem-archive" data-item-id="${esc(it.id)}">归档</button>
       </div>
     </div>`).join('');
-  root.innerHTML = `
-    <div class="page-head"><h2>项目记忆</h2><span class="muted">当前项目：${esc(p.name)}</span>
-      <span class="spacer"></span><button class="btn small" data-action="mem-refresh">刷新</button></div>
-    <div class="page-scroll"><div class="page-col">
+  return `
       <div class="pref-row">
         <div class="card pref-card">
           <h3>生效中的周报偏好 <span class="badge blue">${esc(prefScope)}</span></h3>
@@ -1637,8 +1839,232 @@ function renderMemory() {
           ${personalHtml}
         </div>
       </div>
-      <div class="mem-list">${rows || '<div class="empty-tip">暂无有效记忆。在聊天中告诉助手任务、决定或周报偏好即可自动记录。</div>'}</div>
-    </div></div>`;
+      <div class="mem-list">${rows || '<div class="empty-tip">暂无有效记忆。在聊天中告诉助手任务、决定或周报偏好即可自动记录。</div>'}</div>`;
+}
+
+// ---------- 待审队列 ----------
+
+async function loadReview() {
+  try {
+    const data = await api('/api/review?status=pending');
+    state.reviewItems = data.items || [];
+    state.reviewPending = data.pending || 0;
+    renderSidebar();
+    if (state.view === 'memory' && state.memTab === 'review') renderMemory();
+  } catch (err) { handleApiError(err); }
+}
+
+function payloadSummary(pl) {
+  if (!pl) return '（空）';
+  if (pl.type === 'profile') return `${DIMENSION_ZH[pl.dimension] || pl.dimension || '画像'} · ${pl.text || ''}`;
+  return valueSummary(pl.kind, pl.value);
+}
+
+function renderReviewTab() {
+  if (!state.reviewItems.length) {
+    return '<div class="empty-tip">暂无待审候选。<br>低置信、敏感或全人工审核模式下的候选会出现在这里。</div>';
+  }
+  return state.reviewItems.map((it) => {
+    const pl = it.payload || {};
+    const isProfile = pl.type === 'profile';
+    const quotes = (it.evidence || []).map((e) =>
+      `<div class="source-quote">${esc(e.quote || '')}
+        <div class="small-text muted">消息 #${esc(e.message_id)}${e.qualified === false ? ' · 证据不合格' : ''}</div>
+      </div>`).join('');
+    return `<div class="card review-card">
+      <div class="mem-title">${isProfile ? '<span class="badge blue">画像</span>' : kindBadge(pl.kind)}
+        <span class="badge amber">待审</span><span class="small-text muted">#${esc(it.id)}</span></div>
+      <div class="mem-summary">${esc(payloadSummary(pl))}</div>
+      ${quotes}
+      <div class="mem-meta">原因：${esc(it.pending_reason || '未知')} · ${esc(fmtTime(it.created_at))}</div>
+      <div class="mem-actions" style="margin-top:8px;max-width:none;justify-content:flex-start">
+        <button class="btn small primary" data-action="review-approve" data-id="${esc(it.id)}">批准</button>
+        <button class="btn small" data-action="review-edit" data-id="${esc(it.id)}">编辑后批准</button>
+        <button class="btn small danger" data-action="review-reject" data-id="${esc(it.id)}">拒绝</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function decideReview(id, action, edits) {
+  try {
+    await api(`/api/review/${id}/decide`, { method: 'POST', body: { action, edits } });
+    toast(action === 'reject' ? '已拒绝（相同候选不再复活）' : action === 'edit' ? '已编辑后批准' : '已批准写入', 'success');
+    state.memories = null;
+    await loadReview();
+    await loadProfile();
+    if (state.projectId) await loadMemories().catch(() => {});
+  } catch (err) { handleApiError(err); }
+}
+
+function openReviewEdit(id) {
+  const it = state.reviewItems.find((x) => x.id === id);
+  if (!it) { toast('找不到审核项', 'error'); return; }
+  const pl = JSON.parse(JSON.stringify(it.payload || {}));
+  state.reviewEditing = { id, payload: pl };
+  const isProfile = pl.type === 'profile';
+  const fields = isProfile ? `
+    <label class="field"><span>claim 文本</span><textarea id="rv-text">${esc(pl.text || '')}</textarea></label>
+    <label class="field"><span>别名（逗号分隔，可空）</span><input type="text" id="rv-aliases" value="${esc((pl.aliases || []).join(', '))}"></label>
+    <label class="field"><span>value（JSON，可空）</span><textarea id="rv-value">${esc(pl.value == null ? '' : JSON.stringify(pl.value))}</textarea></label>`
+    : `
+    <label class="field"><span>类型（只读）</span><input type="text" value="${esc(KIND_ZH[pl.kind] || pl.kind || '')}" disabled></label>
+    <label class="field"><span>value（JSON）</span><textarea id="rv-value">${esc(JSON.stringify(pl.value || {}))}</textarea></label>`;
+  pushModal(`编辑后批准 · 审核 #${id}`, `
+    <div class="form-grid">${fields}</div>
+    <div class="small-text muted" style="margin-top:8px">证据原话不可编辑；批准后将按编辑内容版本化写入。</div>`,
+    `<button class="btn" data-action="modal-close">取消</button>
+     <button class="btn primary" data-action="review-edit-submit">批准编辑</button>`);
+}
+
+async function submitReviewEdit() {
+  const ed = state.reviewEditing;
+  if (!ed) return;
+  const val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+  const pl = ed.payload;
+  if (pl.type === 'profile') {
+    const text = val('rv-text');
+    if (!text) { toast('claim 文本不能为空', 'error'); return; }
+    pl.text = text;
+    pl.aliases = val('rv-aliases').split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+    const raw = val('rv-value');
+    if (raw) {
+      try { pl.value = JSON.parse(raw); } catch (_) { toast('value 不是合法 JSON', 'error'); return; }
+    } else pl.value = null;
+  } else {
+    const raw = val('rv-value');
+    try { pl.value = JSON.parse(raw || '{}'); } catch (_) { toast('value 不是合法 JSON', 'error'); return; }
+  }
+  closeAllModals();
+  state.reviewEditing = null;
+  await decideReview(ed.id, 'edit', pl);
+}
+
+// ---------- 个人画像 ----------
+
+async function loadProfile() {
+  try {
+    const data = await api(`/api/profile?project_id=${state.projectId || ''}&include_archived=false`);
+    state.profileClaims = data.claims || [];
+    if (state.view === 'memory' && state.memTab === 'profile') renderMemory();
+  } catch (err) { handleApiError(err); }
+}
+
+function renderProfileTab() {
+  if (!state.profileClaims.length) {
+    return '<div class="empty-tip">暂无画像 claim。<br>对话中表达的偏好/习惯/目标/事实/经历经提取与审核后出现在这里。</div>';
+  }
+  return state.profileClaims.map((c) => `<div class="card mem-item">
+    <div class="mem-main">
+      <div class="mem-title"><span class="badge blue">${esc(DIMENSION_ZH[c.dimension] || c.dimension)}</span>
+        <span class="badge gray">${c.scope === 'personal' ? '个人' : '项目'}</span>
+        <span class="badge gray">v${esc(c.version)}</span>
+        <span class="badge gray">强度 ${esc(Math.round((c.frequency / (c.frequency + 4)) * 100))}%</span></div>
+      <div class="mem-summary">${esc(c.text)}</div>
+      <div class="mem-meta">${esc(c.claim_key)}${(c.aliases || []).length ? ` · 别名：${esc(c.aliases.join('、'))}` : ''} · 强化 ${esc(c.frequency)} 次 · ${esc(fmtTime(c.created_at))}</div>
+    </div>
+    <div class="mem-actions">
+      <button class="btn small" data-action="profile-edit" data-id="${esc(c.id)}">编辑</button>
+      <button class="btn small" data-action="profile-history" data-id="${esc(c.id)}">历史</button>
+      <button class="btn small danger" data-action="profile-archive" data-id="${esc(c.id)}">归档</button>
+    </div>
+  </div>`).join('');
+}
+
+function openProfileEdit(id) {
+  const c = state.profileClaims.find((x) => x.id === id);
+  if (!c) { toast('找不到 claim', 'error'); return; }
+  state.profileEditing = { claim: c, expectedVersion: c.version, conflict: null };
+  replaceTopModal(`编辑画像 · ${DIMENSION_ZH[c.dimension] || c.dimension}`, profileEditFormHtml(state.profileEditing),
+    `<button class="btn" data-action="modal-close">取消</button>
+     <button class="btn primary" data-action="profile-edit-submit">保存修改</button>`);
+}
+
+function profileEditFormHtml(ed) {
+  const c = ed.claim;
+  const banner = ed.conflict ? `<div class="conflict-banner">
+    <strong>这条记忆已更新</strong>（当前版本 v${esc(ed.conflict.current_version)}）。你的草稿已保留；可载入最新内容后重新提交。
+    <div style="margin-top:8px"><button class="btn small" data-action="profile-edit-reload">载入最新内容</button></div></div>` : '';
+  return `${banner}<div class="form-grid">
+    <label class="field"><span>claim 文本</span><textarea id="pf-text">${esc(c.text || '')}</textarea></label>
+    <label class="field"><span>别名（逗号分隔，可空）</span><input type="text" id="pf-aliases" value="${esc((c.aliases || []).join(', '))}"></label>
+    <label class="field"><span>value（JSON，可空）</span><textarea id="pf-value">${esc(c.value == null ? '' : JSON.stringify(c.value))}</textarea></label>
+  </div><div class="small-text muted" style="margin-top:10px">基于版本 v${esc(ed.expectedVersion)} 提交。</div>`;
+}
+
+async function submitProfileEdit() {
+  const ed = state.profileEditing;
+  if (!ed) return;
+  const val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+  const text = val('pf-text');
+  if (!text) { toast('claim 文本不能为空', 'error'); return; }
+  const aliases = val('pf-aliases').split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+  let value = null;
+  const raw = val('pf-value');
+  if (raw) { try { value = JSON.parse(raw); } catch (_) { toast('value 不是合法 JSON', 'error'); return; } }
+  const body = { expected_version: ed.expectedVersion, text, value, aliases };
+  try {
+    const res = await api(`/api/profile/${ed.claim.id}`, { method: 'PATCH', body });
+    if (res.status === 'conflict') {
+      ed.conflict = res; // 保留草稿
+      replaceTopModal(`编辑画像 · ${DIMENSION_ZH[ed.claim.dimension] || ed.claim.dimension}`, profileEditFormHtml(ed),
+        `<button class="btn" data-action="modal-close">取消</button>`);
+      toast('这条记忆已更新，请查看最新内容后重新提交。', 'error');
+      return;
+    }
+    state.profileEditing = null;
+    popModal();
+    toast(res.status === 'noop' ? '内容无变化' : '已保存修改', 'success');
+    await loadProfile();
+  } catch (err) { handleApiError(err); }
+}
+
+async function reloadProfileLatest() {
+  const ed = state.profileEditing;
+  if (!ed || !ed.conflict) return;
+  try {
+    const data = await api(`/api/profile/${ed.claim.id}/versions`);
+    const latest = (data.versions || [])[0];
+    const v = (latest && latest.value) || {};
+    ed.claim = Object.assign({}, ed.claim, {
+      text: v.text != null ? v.text : ed.claim.text,
+      value: v.value != null ? v.value : null,
+      aliases: v.aliases || [],
+      version: ed.conflict.current_version,
+    });
+    ed.expectedVersion = ed.conflict.current_version;
+    ed.conflict = null;
+    replaceTopModal(`编辑画像 · ${DIMENSION_ZH[ed.claim.dimension] || ed.claim.dimension}`, profileEditFormHtml(ed),
+      `<button class="btn" data-action="modal-close">取消</button>
+       <button class="btn primary" data-action="profile-edit-submit">保存修改</button>`);
+  } catch (err) { handleApiError(err); }
+}
+
+async function archiveProfile(id) {
+  const c = state.profileClaims.find((x) => x.id === id);
+  if (!c) return;
+  if (!confirm(`归档画像 claim？\n${c.text}\n归档后不再参与检索注入，可在历史中回查。`)) return;
+  try {
+    const res = await api(`/api/profile/${id}`, { method: 'PATCH', body: { expected_version: c.version, archive: true } });
+    if (res.status === 'conflict') { toast('这条记忆已更新，请刷新后重试。', 'error'); }
+    else toast('已归档', 'success');
+    await loadProfile();
+  } catch (err) { handleApiError(err); }
+}
+
+async function openProfileHistory(id) {
+  try {
+    const data = await api(`/api/profile/${id}/versions`);
+    const rows = (data.versions || []).map((v) => `
+      <div class="version-item ${v.is_current ? 'current' : ''}">
+        <div class="ver-head"><span class="badge ${v.is_current ? 'green' : 'gray'}">v${esc(v.version)}</span>
+          ${v.is_current ? '<span class="badge green">当前</span>' : ''}
+          <span class="badge gray">${esc(v.source_kind || '')}</span></div>
+        <div class="ver-value">${esc((v.value && v.value.text) || JSON.stringify(v.value || {}))}</div>
+        <div class="ver-meta">生效：${esc(fmtTime(v.valid_from))}${v.valid_to ? ` ～ ${esc(fmtTime(v.valid_to))}` : ' 至今'}</div>
+      </div>`).join('');
+    pushModal('画像历史版本', rows || '<div class="empty-tip">暂无版本记录</div>');
+  } catch (err) { handleApiError(err); }
 }
 
 // ---------- 周报 ----------
@@ -1745,15 +2171,28 @@ function modelAdviceHtml() {
 function renderModel() {
   const root = document.getElementById('view-model');
   const st = state.modelStatus;
-  const cfg = state.modelConfig;
   const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const configured = (cfg && cfg.configured) || (st && st.configured);
+  const configured = st && st.configured;
   const check = state.modelCheck;
   const recentText = check
     ? (check.ok ? `最近检查：连接正常（${check.latency_ms != null ? check.latency_ms + ' ms' : '延迟未知'}）` : `最近检查：连接失败（${ERROR_ZH[check.error && check.error.code] || (check.error && check.error.code) || '未知'}）`)
     : '最近检查：尚未检查';
+  const providers = (st && st.providers) || state.providers || [];
+  const roles = (st && st.roles) || state.roles || {};
+  const roleRows = ['reply', 'judge', 'report_evidence', 'report_draft'].map((r) => {
+    const ov = roles[r];
+    return `<div class="kv"><span class="k">${esc(ROLE_ZH[r] || r)}</span><span class="v">${ov
+      ? `${esc(ov.provider_id)} / ${esc(ov.model_id)}` : '继承当前模型'}</span></div>`;
+  }).join('');
+  const providerRows = providers.length ? providers.map((p) => `
+    <div class="kv"><span class="k">${esc(p.name)}</span><span class="v">
+      ${p.enabled ? '<span class="badge green">启用</span>' : '<span class="badge gray">禁用</span>'}
+      ${p.has_key ? `<code>${esc(p.key_masked)}</code>` : '<span class="badge red">无密钥</span>'}
+      <span class="small-text muted">${esc(p.models.length)} 个模型</span></span></div>`).join('')
+    : '<div class="small-text muted">尚未配置 provider。</div>';
   root.innerHTML = `
     <div class="page-head"><h2>模型状态</h2><span class="spacer"></span>
+      <button class="btn small" data-action="nav" data-view="usage">消费计量›</button>
       <button class="btn small" data-action="nav" data-view="config">配置服务›</button></div>
     <div class="page-scroll"><div class="page-col model-grid">
       <div class="card">
@@ -1762,16 +2201,14 @@ function renderModel() {
         <div class="kv"><span class="k">本地后端</span><span class="v">${state.backendRestarting
           ? '<span class="badge amber">重启中</span>' : state.backendAlive
             ? '<span class="badge green">在线</span>' : '<span class="badge red">离线</span>'}</span></div>
-      </div>
-      <div class="card">
-        <h3 style="margin:0 0 6px;font-size:14px">服务模型配置</h3>
         <div class="kv"><span class="k">配置状态</span><span class="v">${configured
           ? '<span class="badge green">已配置</span>' : '<span class="badge red">未配置</span>'}</span></div>
-        <div class="kv"><span class="k">API 地址</span><span class="v">${esc((cfg && cfg.base_url) || '（未设置）')}</span></div>
-        <div class="kv"><span class="k">模型标识</span><span class="v">${esc((cfg && cfg.model) || (st && st.model) || '（未设置）')}</span></div>
-        <div class="kv"><span class="k">API Key</span><span class="v">${cfg && cfg.keyMasked ? `<code>${esc(cfg.keyMasked)}</code>` : '（未设置）'}</span></div>
-        <div class="kv"><span class="k">缺失环境变量</span><span class="v">${st && st.missing && st.missing.length
-          ? st.missing.map((m) => `<code>${esc(m)}</code>`).join(' ') : '无'}</span></div>
+        <div class="kv"><span class="k">当前模型</span><span class="v">${esc(activeModelLabel())}</span></div>
+        ${roleRows}
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 6px;font-size:14px">Providers</h3>
+        ${providerRows}
         <p class="small-text muted" style="margin:6px 0">${esc(recentText)}</p>
         <div class="config-actions">
           <button class="btn primary" data-action="model-check" ${state.modelChecking ? 'disabled' : ''}>${state.modelChecking ? '检查中…' : '检查连接'}</button>
@@ -1779,13 +2216,25 @@ function renderModel() {
           <button class="btn" data-action="model-refresh">刷新状态</button>
         </div>
       </div>
+      <div class="card">
+        <h3 style="margin:0 0 6px;font-size:14px">审核与提取设置</h3>
+        <label class="field"><span>审核模式（review_mode）</span>
+          <select data-change="settings-review_mode">
+            <option value="auto" ${state.settings.review_mode === 'auto' ? 'selected' : ''}>auto · 可靠且有证据自动写入，其余待审</option>
+            <option value="manual" ${state.settings.review_mode === 'manual' ? 'selected' : ''}>manual · 全部候选待审</option>
+          </select></label>
+        <label class="field" style="margin-top:10px"><span>提取模式（extraction_mode）</span>
+          <select data-change="settings-extraction_mode">
+            <option value="async" ${state.settings.extraction_mode === 'async' ? 'selected' : ''}>async · 回复先落库，judge 异步提取</option>
+            <option value="sync_fallback" ${state.settings.extraction_mode === 'sync_fallback' ? 'selected' : ''}>sync_fallback · 单调用 JSON 兜底（回滚开关）</option>
+          </select></label>
+      </div>
       ${modelCheckHtml()}
       ${modelAdviceHtml()}
       <div class="card">
         <h3 style="margin:0 0 6px;font-size:14px">说明</h3>
         <p class="small-text muted" style="line-height:1.8;margin:4px 0">
-          模型访问由本地后端读取启动配置（G:\\Continuum\\.env 或进程环境变量）。API Key 只由本地后端读取，
-          界面仅显示脱敏值，不会进入日志、提示词或报告。<br>
+          密钥由后端 DPAPI 加密落盘，API 与界面仅显示掩码；不进提示词、日志或报告。<br>
           模型不可用时，仍可以管理本机已保存的项目和记忆、浏览来源、打开已有周报；
           待处理的聊天操作和失败的周报任务会保留可识别的状态，并可沿用原请求重试。
         </p>
@@ -1798,35 +2247,571 @@ function renderModel() {
 function renderConfig() {
   if (state.view !== 'config') return;
   const root = document.getElementById('view-config');
-  const cfg = state.modelConfig || {};
-  const draft = state.configDraft || {};
+  const list = state.providers || [];
+  const active = state.activeModel || {};
+  const form = state.providerForm;
+  const rows = list.map((p) => `
+    <div class="card provider-row">
+      <div class="mem-main">
+        <div class="mem-title"><strong>${esc(p.name)}</strong><span class="badge gray">${esc(p.id)}</span>
+          ${p.enabled ? '<span class="badge green">启用</span>' : '<span class="badge gray">禁用</span>'}
+          ${active.provider_id === p.id ? '<span class="badge blue">当前</span>' : ''}</div>
+        <div class="mem-meta">${esc(p.base_url)} · ${p.has_key ? `密钥 <code>${esc(p.key_masked)}</code>` : '<span class="badge red">无密钥</span>'} · ${esc(p.models.length)} 个模型</div>
+      </div>
+      <div class="mem-actions">
+        <button class="btn small" data-action="provider-toggle" data-id="${esc(p.id)}">${p.enabled ? '禁用' : '启用'}</button>
+        <button class="btn small" data-action="provider-test" data-id="${esc(p.id)}">测试连接</button>
+        <button class="btn small" data-action="provider-edit" data-id="${esc(p.id)}">编辑</button>
+        <button class="btn small danger" data-action="provider-delete" data-id="${esc(p.id)}">删除</button>
+      </div>
+    </div>`).join('');
+  const roleOptions = (role) => {
+    const cur = (state.roles || {})[role];
+    const opts = ['<option value="">继承当前模型</option>'];
+    for (const p of list) {
+      if (!p.enabled) continue;
+      for (const m of p.models) {
+        const val = `${p.id}|${m.id}`;
+        const sel = cur && cur.provider_id === p.id && cur.model_id === m.id;
+        opts.push(`<option value="${esc(val)}" ${sel ? 'selected' : ''}>${esc(p.name)} / ${esc(m.id)}</option>`);
+      }
+    }
+    return opts.join('');
+  };
+  const rolesCard = `
+    <div class="card">
+      <h3 style="margin:0 0 8px;font-size:14px">角色模型覆盖</h3>
+      ${['reply', 'judge', 'report_evidence', 'report_draft'].map((r) => `
+        <label class="field" style="margin-bottom:8px"><span>${esc(ROLE_ZH[r] || r)}（${esc(r)}）</span>
+          <select data-change="role-set" data-role="${esc(r)}">${roleOptions(r)}</select></label>`).join('')}
+      <p class="small-text muted" style="margin:4px 0">缺省继承当前模型；选择「继承当前模型」即清除该角色覆盖。</p>
+    </div>`;
+  const formCard = form ? `
+    <div class="card">
+      <h3 style="margin:0 0 8px;font-size:14px">${form.isNew ? '新建 Provider' : `编辑 Provider · ${esc(form.id)}`}</h3>
+      ${form.errors && form.errors.length ? `<div class="error-card" style="margin-bottom:10px"><div class="err-title">表单校验失败</div>${form.errors.map((e) => `<div class="err-detail">${esc(e)}</div>`).join('')}</div>` : ''}
+      <div class="config-form">
+        <label class="field"><span>模板</span>
+          <select data-change="provider-template">
+            <option value="">自定义</option>
+            ${Object.entries(state.templates || {}).map(([k, t]) => `<option value="${esc(k)}" ${form.template === k ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+          </select></label>
+        <label class="field"><span>id（小写字母开头 slug，≤48）</span>
+          <input type="text" id="pv-id" value="${esc(form.id)}" ${form.isNew ? '' : 'disabled'}></label>
+        <label class="field"><span>名称（≤80）</span><input type="text" id="pv-name" value="${esc(form.name)}"></label>
+        <label class="field"><span>Base URL（http/https，不含凭据/查询/片段）</span>
+          <input type="text" id="pv-url" value="${esc(form.base_url)}"></label>
+        <label class="field"><span>API Key（${form.isNew ? '必填' : '留空保留已存密钥'}；保存后仅显掩码）</span>
+          <input type="password" id="pv-key" autocomplete="off" placeholder="${form.keyMasked ? `当前：${esc(form.keyMasked)}` : 'sk-…'}"></label>
+        <label class="field" style="flex-direction:row;align-items:center;gap:8px">
+          <input type="checkbox" id="pv-enabled" ${form.enabled ? 'checked' : ''} style="width:auto">
+          <span style="color:var(--text);font-size:13px">启用该 provider</span></label>
+        <div class="field"><span>模型列表（1..200；上下文窗口 1024..10000000）</span>
+          ${form.models.map((m, i) => `
+            <div class="model-row">
+              <input type="text" data-model-field="id" data-index="${i}" value="${esc(m.id)}" placeholder="模型 id">
+              <input type="text" data-model-field="name" data-index="${i}" value="${esc(m.name || '')}" placeholder="显示名（可空）">
+              <input type="text" data-model-field="context_window" data-index="${i}" value="${m.context_window == null ? '' : esc(m.context_window)}" placeholder="上下文窗口">
+              <button class="btn small danger" data-action="provider-model-remove" data-index="${i}" aria-label="移除模型">×</button>
+            </div>`).join('')}
+          <button class="btn small" data-action="provider-model-add">＋ 添加模型</button>
+        </div>
+      </div>
+      <div class="config-actions">
+        <button class="btn primary" data-action="provider-save">保存</button>
+        <button class="btn" data-action="provider-cancel">取消</button>
+      </div>
+    </div>` : '';
+  const testResult = state.providerTestResult ? `
+    <div class="card advice-card ${state.providerTestResult.ok ? 'ok' : 'err'}">
+      <h3>${state.providerTestResult.ok ? '✓ 连接正常' : '✗ 连接失败'} · ${esc(state.providerTestResult.id)}</h3>
+      <p>${state.providerTestResult.ok
+        ? `延迟：${esc(state.providerTestResult.latency_ms != null ? state.providerTestResult.latency_ms + ' ms' : '未知')}`
+        : esc(ERROR_ZH[state.providerTestResult.error && state.providerTestResult.error.code] || (state.providerTestResult.error && state.providerTestResult.error.message) || '未知错误')}</p>
+    </div>` : '';
   root.innerHTML = `
     <div class="page-head"><h2>服务模型配置</h2><span class="muted">安妮 ANNIE</span>
       <span class="spacer"></span><button class="btn small" data-action="nav" data-view="model">返回模型状态›</button></div>
     <div class="page-scroll"><div class="page-col model-grid">
-      <div class="card">
-        <div class="config-form">
-          <label class="field"><span>API 地址（PERSONAL_AGENT_BASE_URL）</span>
-            <input type="text" id="cfg-base" value="${esc(draft.base || cfg.base_url || '')}" placeholder="https://你的服务地址/v1"></label>
-          <label class="field"><span>API Key（PERSONAL_AGENT_API_KEY，留空保留当前密钥）</span>
-            <input type="password" id="cfg-key" autocomplete="off" placeholder="${cfg.keyMasked ? `当前：${esc(cfg.keyMasked)}` : '尚未设置'}"></label>
-          <label class="field"><span>模型标识（PERSONAL_AGENT_MODEL）</span>
-            <input type="text" id="cfg-model" value="${esc(draft.model || cfg.model || '')}" placeholder="模型标识"></label>
-        </div>
-        <div class="config-actions">
-          <button class="btn primary" data-action="save-config" ${state.configSaving ? 'disabled' : ''}>${state.configSaving ? '保存并重启中…' : '保存并重启后端'}</button>
-          <button class="btn" data-action="model-check" ${state.modelChecking ? 'disabled' : ''}>${state.modelChecking ? '检查中…' : '检查连接'}</button>
-        </div>
-        <p class="small-text muted" style="margin:10px 0 0;line-height:1.7">
-          保存后主进程合并写入 G:\\Continuum\\.env（保留无关行与注释），自动重启后端并轮询健康；
-          成功后清空密钥输入框，仅显示脱敏值（前3+****+末4）。密钥不写日志、不进入提示词或报告。</p>
-        ${state.configSaveError ? `<div class="error-card" style="margin-top:12px">
-          <div class="err-title">保存失败</div><div class="err-detail">${esc(state.configSaveError)}</div>
-          <button class="btn small" data-action="save-config">重试</button></div>` : ''}
+      <div class="config-actions" style="margin:0">
+        <button class="btn primary" data-action="provider-new">＋ 新建 Provider</button>
+        <button class="btn" data-action="provider-import-env">从 .env 导入</button>
       </div>
-      ${modelCheckHtml()}
-      ${modelAdviceHtml()}
+      ${rows || '<div class="empty-tip">尚未配置 provider。新建或从 .env 导入。</div>'}
+      ${testResult}
+      ${formCard}
+      ${rolesCard}
+      <div class="card">
+        <p class="small-text muted" style="line-height:1.8;margin:4px 0">
+          密钥由后端 DPAPI 加密落盘（绑定当前 Windows 用户；换机/换用户需重新填写）。
+          API 与界面仅返回掩码（前3+****+末4），密钥不进提示词、日志或报告。<br>
+          「从 .env 导入」会把仓库根 .env 的三项配置导入为 custom provider；导入后后端不再读取 .env（文件保留）。</p>
+      </div>
     </div></div>`;
+}
+
+// ---------- Provider 表单 / 校验 / 动作 ----------
+
+function readProviderForm() {
+  const form = state.providerForm;
+  if (!form) return null;
+  const val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+  form.id = val('pv-id');
+  form.name = val('pv-name');
+  form.base_url = val('pv-url');
+  form.api_key = val('pv-key');
+  const en = document.getElementById('pv-enabled');
+  form.enabled = en ? en.checked : true;
+  document.querySelectorAll('[data-model-field]').forEach((el) => {
+    const i = Number(el.dataset.index);
+    const field = el.dataset.modelField;
+    if (!form.models[i]) return;
+    if (field === 'context_window') {
+      const raw = el.value.trim();
+      form.models[i].context_window = raw === '' ? null : Number(raw);
+    } else {
+      form.models[i][field] = el.value.trim();
+    }
+  });
+  return form;
+}
+
+function validateProviderForm(form, hasSavedKey) {
+  const errors = [];
+  if (!/^[a-z][a-z0-9-]{0,47}$/.test(form.id || '')) errors.push('provider id 需为小写字母开头的 slug（≤48）');
+  if (!form.name || form.name.length > 80) errors.push('provider 名称必填且 ≤80 字');
+  try {
+    const u = new URL(form.base_url);
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash) {
+      errors.push('base_url 需为 http/https 且不含凭据/查询/片段');
+    }
+  } catch (_) { errors.push('base_url 需为 http/https 且不含凭据/查询/片段'); }
+  if (!form.api_key && !hasSavedKey) errors.push('API Key 必填');
+  const models = form.models || [];
+  if (!models.length || models.length > 200) errors.push('模型列表需 1..200 项');
+  const seen = new Set();
+  for (const m of models) {
+    if (!m.id || /\s/.test(m.id) || m.id.length > 128) errors.push(`模型 id 不合法：${m.id || '(空)'}`);
+    else if (seen.has(m.id)) errors.push(`模型重复：${m.id}`);
+    else seen.add(m.id);
+    const cw = m.context_window;
+    if (cw != null && (!Number.isInteger(cw) || cw < 1024 || cw > 10000000)) errors.push(`上下文窗口不合法：${m.id}`);
+  }
+  return errors;
+}
+
+function openProviderForm(existing) {
+  if (existing) {
+    state.providerForm = {
+      isNew: false, id: existing.id, name: existing.name, template: existing.template || '',
+      base_url: existing.base_url, api_key: '', enabled: !!existing.enabled,
+      keyMasked: existing.key_masked || '', hasSavedKey: !!existing.has_key,
+      models: existing.models.map((m) => ({ id: m.id, name: m.name || '', context_window: m.context_window == null ? null : m.context_window })),
+      errors: [],
+    };
+  } else {
+    state.providerForm = {
+      isNew: true, id: '', name: '', template: '', base_url: '', api_key: '', enabled: true,
+      keyMasked: '', hasSavedKey: false, models: [{ id: '', name: '', context_window: null }], errors: [],
+    };
+  }
+  renderConfig();
+}
+
+async function saveProvider() {
+  const form = readProviderForm();
+  if (!form) return;
+  const errors = validateProviderForm(form, form.hasSavedKey);
+  if (errors.length) { form.errors = errors; renderConfig(); return; }
+  const body = {
+    id: form.id, name: form.name, template: form.template || null, base_url: form.base_url,
+    enabled: form.enabled, models: form.models.map((m) => ({ id: m.id, name: m.name || null, context_window: m.context_window })),
+  };
+  if (form.api_key) body.api_key = form.api_key;
+  try {
+    const res = form.isNew
+      ? await api('/api/providers', { method: 'POST', body })
+      : await api(`/api/providers/${encodeURIComponent(form.id)}`, { method: 'PUT', body });
+    if (res && res.key_enc) delete res.key_enc; // 密文也不进渲染进程持久态
+    state.providerForm = null;
+    toast('Provider 已保存', 'success');
+    await loadProviders();
+    await loadModelStatus().catch(() => {});
+  } catch (err) {
+    form.errors = [err.payload && err.payload.message ? err.payload.message : (err.message || '保存失败')];
+    renderConfig();
+  }
+}
+
+async function toggleProvider(id) {
+  const p = (state.providers || []).find((x) => x.id === id);
+  if (!p) return;
+  try {
+    await api(`/api/providers/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: { id: p.id, name: p.name, template: p.template, base_url: p.base_url, enabled: !p.enabled, models: p.models },
+    });
+    await loadProviders();
+    await loadModelStatus().catch(() => {});
+  } catch (err) { handleApiError(err); }
+}
+
+async function deleteProvider(id) {
+  if (!confirm(`删除 provider「${id}」？其角色覆盖与当前模型选择（若指向它）将被清除。`)) return;
+  try {
+    await api(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('已删除', 'success');
+    await loadProviders();
+    await loadModelStatus().catch(() => {});
+  } catch (err) { handleApiError(err); }
+}
+
+async function testProvider(id) {
+  try {
+    const res = await api(`/api/providers/${encodeURIComponent(id)}/test`, { method: 'POST', body: {} });
+    state.providerTestResult = Object.assign({ id }, res);
+  } catch (err) {
+    state.providerTestResult = { id, ok: false, error: { code: err.code || 'network', message: err.message } };
+  }
+  renderConfig();
+}
+
+async function importEnvProviders() {
+  try {
+    const res = await api('/api/providers/import-env', { method: 'POST' });
+    toast(res.imported ? '已从 .env 导入 provider' : '.env 无可导入配置', res.imported ? 'success' : 'info');
+    await loadProviders();
+    await loadModelStatus().catch(() => {});
+  } catch (err) { handleApiError(err); }
+}
+
+async function setRole(role, value) {
+  try {
+    if (!value) {
+      await api('/api/models/roles', { method: 'PUT', body: { role, provider_id: null } });
+    } else {
+      const [provider_id, model_id] = value.split('|');
+      await api('/api/models/roles', { method: 'PUT', body: { role, provider_id, model_id } });
+    }
+    await loadProviders();
+    toast('角色模型已更新', 'success');
+  } catch (err) { handleApiError(err); }
+}
+
+async function loadProviders() {
+  try {
+    const data = await api('/api/providers');
+    state.providers = (data.providers || []).map((p) => {
+      const q = Object.assign({}, p);
+      delete q.key_enc; // 密文不进渲染进程
+      return q;
+    });
+    state.activeModel = data.active || null;
+    state.roles = data.roles || {};
+    state.templates = data.templates || {};
+    state.providersError = '';
+  } catch (err) {
+    state.providersError = err.message || '读取 provider 失败';
+  }
+  renderSidebar();
+  if (state.view === 'config') renderConfig();
+  if (state.view === 'model') renderModel();
+  if (state.view === 'chat') renderChat();
+}
+
+async function loadSettings() {
+  try {
+    state.settings = await api('/api/settings');
+  } catch (_) { /* 保留默认 */ }
+  if (state.view === 'model') renderModel();
+}
+
+async function saveSettings(patch) {
+  try {
+    state.settings = await api('/api/settings', { method: 'PUT', body: patch });
+    toast('设置已保存', 'success');
+  } catch (err) { handleApiError(err); }
+  if (state.view === 'model') renderModel();
+}
+
+// ---------- composer 模型 picker ----------
+
+function showPicker(anchor) {
+  const root = document.getElementById('popover-root');
+  const groups = (state.providers || []).filter((p) => p.enabled).map((p) => {
+    const items = p.models.map((m) => {
+      const sel = state.activeModel && state.activeModel.provider_id === p.id && state.activeModel.model_id === m.id;
+      return `<button class="popover-item picker-item ${sel ? 'active' : ''}" data-action="picker-select" data-provider="${esc(p.id)}" data-model="${esc(m.id)}">
+        <span class="p-main">${esc(m.name || m.id)}${sel ? ' ✓' : ''}</span>
+        <span class="p-sub">${m.context_window ? `${esc(m.context_window)} ctx` : '上下文未知'} · ${esc(m.id)}</span>
+      </button>`;
+    }).join('');
+    return `<div class="picker-group"><div class="picker-group-name">${esc(p.name)}</div>${items}</div>`;
+  }).join('');
+  root.innerHTML = `<div class="popover picker-pop" role="menu">${groups || '<div class="popover-item muted">无可用 provider，请先配置服务</div>'}</div>`;
+  root.classList.remove('hidden');
+  const pop = root.firstElementChild;
+  const r = anchor.getBoundingClientRect();
+  const left = Math.min(Math.max(8, r.left), window.innerWidth - pop.offsetWidth - 8);
+  let top = r.top - pop.offsetHeight - 6;
+  if (top < 8) top = Math.min(r.bottom + 6, window.innerHeight - pop.offsetHeight - 8);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+}
+
+async function selectModel(providerId, modelId) {
+  try {
+    const res = await api('/api/models/active', { method: 'PUT', body: { provider_id: providerId, model_id: modelId } });
+    state.activeModel = res.active || { provider_id: providerId, model_id: modelId };
+    toast(`已切换模型：${providerId} / ${modelId}`, 'success');
+    renderChat();
+    renderSidebar();
+    if (state.view === 'model') renderModel();
+  } catch (err) { handleApiError(err); }
+}
+
+// ---------- 首启引导 ----------
+
+function needsOnboarding() {
+  if (state.onboardingDismissed) return false;
+  if (state.providersError) return false; // 读取失败走重试覆盖层，不误判未配置
+  if (!state.providers) return false;
+  const any = state.providers.some((p) => p.enabled && p.has_key);
+  if (any) return false;
+  return !(state.modelStatus && state.modelStatus.configured); // env 兜底可用时不阻塞
+}
+
+function onboardingHtml() {
+  if (state.providersError) {
+    return `<div class="onboard-card">
+      <h3>读取模型配置失败</h3>
+      <p class="muted">${esc(state.providersError)}</p>
+      <button class="btn primary" data-action="onboarding-retry">重试</button>
+    </div>`;
+  }
+  const ob = state.onboarding || { template: 'deepseek', base_url: '', api_key: '', error: '', busy: false };
+  const tpl = (state.templates || {})[ob.template];
+  return `<div class="onboard-card">
+    <div class="brand" style="padding:0 0 10px"><img src="${MASCOT}" alt=""><span class="brand-name">安妮 ANNIE</span></div>
+    <h3>配置模型服务后开始</h3>
+    <p class="muted">选择一个模板或自定义，填写 API Key 保存并自动测试连接。密钥由本机后端加密保存，界面仅显掩码。</p>
+    ${ob.error ? `<div class="error-card" style="margin:8px 0"><div class="err-detail">${esc(ob.error)}</div></div>` : ''}
+    <div class="config-form">
+      <label class="field"><span>模板</span>
+        <select data-change="onboard-template">
+          ${Object.entries(state.templates || {}).map(([k, t]) => `<option value="${esc(k)}" ${ob.template === k ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+          <option value="" ${!ob.template ? 'selected' : ''}>自定义</option>
+        </select></label>
+      <label class="field"><span>Base URL</span><input type="text" id="ob-url" value="${esc(ob.base_url || (tpl ? tpl.base_url : ''))}"></label>
+      <label class="field"><span>API Key</span><input type="password" id="ob-key" autocomplete="off" value="${esc(ob.api_key || '')}"></label>
+    </div>
+    <div class="config-actions">
+      <button class="btn primary" data-action="onboarding-save" ${ob.busy ? 'disabled' : ''}>${ob.busy ? '保存并测试中…' : '保存并进入工作区'}</button>
+      <button class="btn" data-action="onboarding-skip">稍后配置</button>
+    </div>
+  </div>`;
+}
+
+async function onboardingSave() {
+  const url = (document.getElementById('ob-url') || {}).value || '';
+  const key = (document.getElementById('ob-key') || {}).value || '';
+  const ob = state.onboarding || { template: 'deepseek' };
+  ob.base_url = url.trim();
+  ob.api_key = key.trim();
+  ob.error = '';
+  if (!ob.base_url || !ob.api_key) { ob.error = 'Base URL 与 API Key 必填'; state.onboarding = ob; renderChat(); return; }
+  const tpl = (state.templates || {})[ob.template];
+  const models = (tpl ? tpl.models : ['default-model']).map((id) => ({ id, name: null, context_window: null }));
+  ob.busy = true;
+  state.onboarding = ob;
+  renderChat();
+  try {
+    const pid = ob.template || 'custom';
+    const body = { id: pid, name: tpl ? tpl.name : '自定义', template: ob.template || null, base_url: ob.base_url, api_key: ob.api_key, enabled: true, models };
+    const exists = (state.providers || []).some((p) => p.id === pid);
+    if (exists) await api(`/api/providers/${encodeURIComponent(pid)}`, { method: 'PUT', body });
+    else await api('/api/providers', { method: 'POST', body });
+    await loadProviders();
+    const test = await api(`/api/providers/${encodeURIComponent(pid)}/test`, { method: 'POST', body: {} });
+    if (!test.ok) {
+      ob.error = `连接测试失败：${ERROR_ZH[test.error && test.error.code] || (test.error && test.error.message) || '未知'}。可修改后重试或稍后配置。`;
+      ob.busy = false;
+      state.onboarding = ob;
+      renderChat();
+      return;
+    }
+    state.onboarding = null;
+    state.onboardingDismissed = true;
+    toast('模型服务已就绪', 'success');
+    await loadModelStatus().catch(() => {});
+    renderChat();
+  } catch (err) {
+    ob.error = (err.payload && err.payload.message) || err.message || '保存失败';
+    ob.busy = false;
+    state.onboarding = ob;
+    renderChat();
+  }
+}
+
+// ---------- 消费计量 ----------
+
+async function loadUsage() {
+  const u = state.usage;
+  try {
+    const q = (g) => `/api/usage/summary?group=${g}${u.from ? `&from=${u.from}` : ''}${u.to ? `&to=${u.to}` : ''}`;
+    const [day, model, calls] = await Promise.all([api(q('day')), api(q('model')), api('/api/usage/calls?limit=200')]);
+    u.day = day.buckets || [];
+    u.model = model.buckets || [];
+    u.calls = calls.calls || [];
+    u.loaded = true;
+  } catch (err) { handleApiError(err); }
+  if (state.view === 'usage') renderUsage();
+}
+
+function fmtNum(n) {
+  return Number(n || 0).toLocaleString('zh-CN');
+}
+
+function svgStackedDay(buckets) {
+  if (!buckets.length) return '<div class="empty-tip">该范围暂无调用记录。</div>';
+  const W = 720, H = 210, padL = 46, padB = 26, padT = 10;
+  const max = Math.max(...buckets.map((b) => b.input + b.output), 1);
+  const bw = Math.min(46, (W - padL - 10) / buckets.length - 6);
+  const bars = buckets.map((b, i) => {
+    const x = padL + i * ((W - padL - 10) / buckets.length) + 3;
+    const fresh = Math.max(0, b.input - b.cached);
+    const segs = [
+      { v: fresh, cls: 'seg-input' },
+      { v: b.cached, cls: 'seg-cached' },
+      { v: b.output, cls: 'seg-output' },
+    ];
+    let y = H - padB;
+    const rects = segs.map((s) => {
+      const h = (s.v / max) * (H - padB - padT);
+      y -= h;
+      return h > 0 ? `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" class="${s.cls}"><title>${esc(b.key)} · ${fmtNum(s.v)} tok</title></rect>` : '';
+    }).join('');
+    const label = buckets.length > 16 ? b.key.slice(5) : b.key;
+    return `${rects}<text x="${(x + bw / 2).toFixed(1)}" y="${H - 8}" class="chart-label" text-anchor="middle">${esc(label)}</text>`;
+  }).join('');
+  const ticks = [0, 0.5, 1].map((f) => {
+    const y = H - padB - f * (H - padB - padT);
+    return `<line x1="${padL}" y1="${y}" x2="${W - 6}" y2="${y}" class="chart-grid"/><text x="${padL - 6}" y="${y + 4}" class="chart-label" text-anchor="end">${fmtNum(Math.round(max * f))}</text>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="按日堆叠用量柱状图">${ticks}${bars}</svg>
+    <div class="chart-legend"><span><i class="seg-input"></i>输入（不含缓存）</span><span><i class="seg-cached"></i>缓存命中</span><span><i class="seg-output"></i>输出</span></div>`;
+}
+
+function svgModelBars(buckets) {
+  if (!buckets.length) return '<div class="empty-tip">暂无模型用量。</div>';
+  const W = 720, rowH = 30, H = buckets.length * rowH + 10;
+  const max = Math.max(...buckets.map((b) => b.total), 1);
+  const rows = buckets.map((b, i) => {
+    const y = i * rowH + 6;
+    const w = (b.total / max) * (W - 380);
+    return `<text x="0" y="${y + 14}" class="chart-label">${esc(b.key)}</text>
+      <rect x="150" y="${y}" width="${Math.max(w, 2).toFixed(1)}" height="16" rx="4" class="seg-input"><title>${esc(b.key)} · ${fmtNum(b.total)} tok</title></rect>
+      <text x="${150 + Math.max(w, 2) + 6}" y="${y + 13}" class="chart-label">${fmtNum(b.total)} tok · ${b.calls} 次${b.cost != null ? ` · ¥${b.cost}` : ''}</text>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="按模型用量柱状图">${rows}</svg>`;
+}
+
+function svgDonut(cached, fresh) {
+  const total = cached + fresh;
+  if (!total) return '<div class="empty-tip">暂无已报告用量的输入构成。</div>';
+  const R = 54, C = 2 * Math.PI * R;
+  const frac = cached / total;
+  return `<svg viewBox="0 0 160 160" class="chart donut" role="img" aria-label="输入构成环图">
+    <circle cx="80" cy="80" r="${R}" class="donut-fresh" stroke-width="22" fill="none"/>
+    <circle cx="80" cy="80" r="${R}" class="donut-cached" stroke-width="22" fill="none"
+      stroke-dasharray="${(frac * C).toFixed(2)} ${C.toFixed(2)}" transform="rotate(-90 80 80)"/>
+    <text x="80" y="76" class="donut-text" text-anchor="middle">${Math.round(frac * 100)}%</text>
+    <text x="80" y="96" class="chart-label" text-anchor="middle">缓存命中</text>
+  </svg>
+  <div class="chart-legend"><span><i class="seg-cached"></i>缓存 ${fmtNum(cached)}</span><span><i class="seg-input"></i>新输入 ${fmtNum(fresh)}</span></div>`;
+}
+
+function renderUsage() {
+  if (state.view !== 'usage') return;
+  const root = document.getElementById('view-usage');
+  const u = state.usage;
+  const totals = u.day.reduce((a, b) => ({
+    calls: a.calls + b.calls, total: a.total + b.total, seconds: a.seconds + b.seconds,
+    cost: a.cost + (b.cost || 0), hasCost: a.hasCost || b.cost != null,
+  }), { calls: 0, total: 0, seconds: 0, cost: 0, hasCost: false });
+  const cachedSum = u.day.reduce((s, b) => s + b.cached, 0);
+  const freshSum = u.day.reduce((s, b) => s + Math.max(0, b.input - b.cached), 0);
+  const callsRows = u.calls.map((c) => `
+    <tr>
+      <td>${esc(fmtTime(c.created_at))}</td>
+      <td>${esc(CALL_ROLE_ZH[c.role] || c.role)}</td>
+      <td>${esc(c.model || '—')}</td>
+      <td>${fmtNum(c.input_tokens)}</td>
+      <td>${fmtNum(c.output_tokens)}</td>
+      <td>${c.cached_tokens == null ? '—' : fmtNum(c.cached_tokens)}</td>
+      <td>${esc(c.seconds)}s</td>
+      <td>${c.usage_reported ? '<span class="badge green">已报告</span>' : '<span class="badge amber">用量未报告</span>'}</td>
+      <td>${c.error_code ? `<span class="badge red">${esc(c.error_code)}</span>` : '—'}</td>
+    </tr>`).join('');
+  const priceModels = Array.from(new Set([
+    ...u.model.map((b) => b.key), ...u.calls.map((c) => c.model).filter(Boolean), ...Object.keys(u.prices || {}),
+  ]));
+  const priceRows = priceModels.map((m) => {
+    const pr = (u.prices || {})[m] || {};
+    return `<div class="model-row">
+      <span class="price-model">${esc(m)}</span>
+      <input type="text" data-price-model="${esc(m)}" data-price-field="input_per_m" value="${pr.input_per_m == null ? '' : esc(pr.input_per_m)}" placeholder="输入 / 百万 tok">
+      <input type="text" data-price-model="${esc(m)}" data-price-field="output_per_m" value="${pr.output_per_m == null ? '' : esc(pr.output_per_m)}" placeholder="输出 / 百万 tok">
+    </div>`;
+  }).join('');
+  root.innerHTML = `
+    <div class="page-head"><h2>消费计量</h2><span class="spacer"></span>
+      <button class="btn small" data-action="usage-refresh">刷新</button></div>
+    <div class="page-scroll"><div class="page-col model-grid">
+      <div class="card report-controls">
+        <label class="field"><span>开始日期（可空）</span><input type="date" data-change="usage-from" value="${esc(u.from)}"></label>
+        <label class="field"><span>结束日期（可空）</span><input type="date" data-change="usage-to" value="${esc(u.to)}"></label>
+        <span class="small-text muted">合计 ${fmtNum(totals.calls)} 次调用 · ${fmtNum(totals.total)} tok · ${esc(totals.seconds.toFixed(1))}s${totals.hasCost ? ` · 估算 ¥${totals.cost.toFixed(4)}` : ' · 未配置单价，不显示金额'}</span>
+      </div>
+      <div class="card"><h3 style="margin:0 0 8px;font-size:14px">按日堆叠（输入/缓存/输出）</h3>${svgStackedDay(u.day)}</div>
+      <div class="card"><h3 style="margin:0 0 8px;font-size:14px">按模型</h3>${svgModelBars(u.model)}</div>
+      <div class="card"><h3 style="margin:0 0 8px;font-size:14px">输入构成（仅已报告部分）</h3>${svgDonut(cachedSum, freshSum)}</div>
+      <div class="card">
+        <div class="mem-title" style="justify-content:space-between">
+          <h3 style="margin:0;font-size:14px">调用明细（最近 ${u.calls.length} 条）</h3>
+          <button class="btn small" data-action="usage-toggle-calls">${u.showCalls ? '收起' : '展开'}</button>
+        </div>
+        ${u.showCalls ? `<div class="table-wrap"><table class="usage-table">
+          <thead><tr><th>时间</th><th>角色</th><th>模型</th><th>input</th><th>output</th><th>cached</th><th>耗时</th><th>用量</th><th>错误</th></tr></thead>
+          <tbody>${callsRows || '<tr><td colspan="9">暂无调用</td></tr>'}</tbody></table></div>` : ''}
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 8px;font-size:14px">单价设置（每百万 token）</h3>
+        ${priceRows || '<div class="small-text muted">暂无模型记录。</div>'}
+        <div class="config-actions"><button class="btn primary" data-action="usage-save-prices">保存单价</button></div>
+        <p class="small-text muted" style="margin:8px 0 0">未配置单价的模型不显示金额；配置后汇总与按模型图显示估算费用。</p>
+      </div>
+    </div></div>`;
+}
+
+async function savePrices() {
+  const prices = {};
+  document.querySelectorAll('[data-price-model]').forEach((el) => {
+    const m = el.dataset.priceModel;
+    const f = el.dataset.priceField;
+    const raw = el.value.trim();
+    if (raw === '') return;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) { toast(`单价不合法：${m}.${f}`, 'error'); return; }
+    prices[m] = prices[m] || {};
+    prices[m][f] = n;
+  });
+  try {
+    const res = await api('/api/usage/prices', { method: 'PUT', body: prices });
+    state.usage.prices = res.prices || prices;
+    toast('单价已保存', 'success');
+    await loadUsage();
+  } catch (err) { handleApiError(err); }
 }
 
 // ---------- 事件委托 ----------
@@ -1863,7 +2848,8 @@ const actions = {
   'toggle-details': () => {
     state.detailsOpen = !state.detailsOpen;
     renderChat();
-    if (!state.detailsOpen) {
+    if (state.detailsOpen) loadContextMonitor();
+    else {
       const btn = document.getElementById('details-toggle');
       if (btn) btn.focus();
     }
@@ -1979,8 +2965,60 @@ const actions = {
   'report-show-folder': () => showReportInFolder(),
   'report-refresh': () => loadRuns().catch(handleApiError),
   'model-check': () => runModelCheck(),
-  'model-refresh': () => loadModelStatus().catch(handleApiError),
-  'save-config': () => saveConfig(),
+  'model-refresh': () => { loadModelStatus().catch(handleApiError); loadProviders(); },
+  'more-menu': (el) => showPopover(el, [
+    { label: '消费计量', action: 'nav', view: 'usage', icon: icon('doc', 14) },
+    { label: '模型状态', action: 'nav', view: 'model', icon: icon('target', 14) },
+  ]),
+  'mem-tab': (el) => {
+    state.memTab = el.dataset.tab;
+    renderMemory();
+    if (state.memTab === 'review') loadReview();
+    if (state.memTab === 'profile') loadProfile();
+  },
+  'review-approve': (el) => decideReview(Number(el.dataset.id), 'approve'),
+  'review-reject': (el) => decideReview(Number(el.dataset.id), 'reject'),
+  'review-edit': (el) => openReviewEdit(Number(el.dataset.id)),
+  'review-edit-submit': () => submitReviewEdit(),
+  'profile-edit': (el) => openProfileEdit(Number(el.dataset.id)),
+  'profile-history': (el) => openProfileHistory(Number(el.dataset.id)),
+  'profile-archive': (el) => archiveProfile(Number(el.dataset.id)),
+  'profile-edit-submit': () => submitProfileEdit(),
+  'profile-edit-reload': () => reloadProfileLatest(),
+  'retry-extraction': async (el) => {
+    try {
+      await api(`/api/events/${Number(el.dataset.eventId)}/retry-extraction`, { method: 'POST' });
+      toast('已重新提交提取', 'success');
+      await refreshThread();
+    } catch (err) { handleApiError(err); }
+  },
+  'ctx-refresh': () => loadContextMonitor(),
+  'picker-open': (el) => showPicker(el),
+  'picker-select': (el) => selectModel(el.dataset.provider, el.dataset.model),
+  'provider-new': () => openProviderForm(null),
+  'provider-edit': (el) => openProviderForm((state.providers || []).find((p) => p.id === el.dataset.id)),
+  'provider-save': () => saveProvider(),
+  'provider-cancel': () => { state.providerForm = null; renderConfig(); },
+  'provider-delete': (el) => deleteProvider(el.dataset.id),
+  'provider-test': (el) => testProvider(el.dataset.id),
+  'provider-toggle': (el) => toggleProvider(el.dataset.id),
+  'provider-import-env': () => importEnvProviders(),
+  'provider-model-add': () => {
+    readProviderForm();
+    state.providerForm.models.push({ id: '', name: '', context_window: null });
+    renderConfig();
+  },
+  'provider-model-remove': (el) => {
+    readProviderForm();
+    state.providerForm.models.splice(Number(el.dataset.index), 1);
+    renderConfig();
+  },
+  'usage-refresh': () => loadUsage(),
+  'usage-toggle-calls': () => { state.usage.showCalls = !state.usage.showCalls; renderUsage(); },
+  'usage-save-prices': () => savePrices(),
+  'onboarding-save': () => onboardingSave(),
+  'onboarding-skip': () => { state.onboardingDismissed = true; state.onboarding = null; renderChat(); },
+  'onboarding-retry': () => { state.providersError = ''; loadProviders(); },
 };
 
 document.addEventListener('click', (e) => {
@@ -2006,6 +3044,34 @@ document.addEventListener('change', (e) => {
     state.reportStart = el.value; state.generateRequestId = null;
   } else if (kind === 'report-end') {
     state.reportEnd = el.value; state.generateRequestId = null;
+  } else if (kind === 'settings-review_mode') {
+    saveSettings({ review_mode: el.value });
+  } else if (kind === 'settings-extraction_mode') {
+    saveSettings({ extraction_mode: el.value });
+  } else if (kind === 'role-set') {
+    setRole(el.dataset.role, el.value);
+  } else if (kind === 'provider-template') {
+    readProviderForm();
+    const t = (state.templates || {})[el.value];
+    state.providerForm.template = el.value;
+    if (t) {
+      state.providerForm.base_url = t.base_url;
+      state.providerForm.models = t.models.map((id) => ({ id, name: '', context_window: null }));
+      if (!state.providerForm.name) state.providerForm.name = t.name;
+      if (!state.providerForm.id) state.providerForm.id = el.value;
+    }
+    renderConfig();
+  } else if (kind === 'onboard-template') {
+    const ob = state.onboarding || {};
+    ob.template = el.value;
+    const t = (state.templates || {})[el.value];
+    ob.base_url = t ? t.base_url : '';
+    state.onboarding = ob;
+    renderChat();
+  } else if (kind === 'usage-from') {
+    state.usage.from = el.value; loadUsage();
+  } else if (kind === 'usage-to') {
+    state.usage.to = el.value; loadUsage();
   }
 });
 
@@ -2018,6 +3084,8 @@ document.addEventListener('input', (e) => {
     state.wsSearch = e.target.value;
     state.wsSearchFocus = true;
     renderSidebar();
+  } else if (e.target.dataset && e.target.dataset.modelField) {
+    readProviderForm(); // 同步模型行输入到表单状态（不重渲染，保持焦点）
   }
 });
 
@@ -2121,7 +3189,7 @@ if (BRIDGE && BRIDGE.onBackendEvent) {
 // ---------- 初始化 ----------
 
 /* dev-only：CONTINUUM_INITIAL_VIEW=chat|memory|reports|model|config（主进程经 URL query 传入） */
-const INITIAL_VIEW_MAP = { chat: 'chat', memory: 'memory', reports: 'report', report: 'report', model: 'model', config: 'config' };
+const INITIAL_VIEW_MAP = { chat: 'chat', memory: 'memory', reports: 'report', report: 'report', model: 'model', config: 'config', usage: 'usage' };
 const requestedInitialView = INITIAL_VIEW_MAP[
   new URLSearchParams(window.location.search).get('continuumView') || 'chat'] || 'chat';
 
@@ -2133,8 +3201,12 @@ async function init() {
   } catch (err) {
     toast('初始化失败：' + (err.message || '无法连接本地后端'), 'error');
   }
+  openThreadStream(state.threadId);
   loadModelStatus().catch(() => {});
   loadModelConfig();
+  loadProviders();
+  loadSettings();
+  loadReview();
   loadRunningReports();
   renderCurrentView();
   if (requestedInitialView !== 'chat') switchView(requestedInitialView);

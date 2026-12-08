@@ -124,3 +124,39 @@ class ReportDraft(BaseModel):
     title: str | None = None
     summary: str | None = None
     sections: list[ReportSection] = Field(min_length=1)
+
+
+# ---------- V2：后台 judge 输出 ----------
+
+Confidence = Literal["high", "medium", "low"]
+
+
+class JudgeUpdate(BaseModel):
+    kind: MemoryKind
+    item_id: int | None = None
+    item_key: str | None = None
+    value: dict = Field(default_factory=dict)
+    evidence: str = ""
+    scope: Literal["project", "personal"] = "project"
+    confidence: Confidence = "high"
+    sensitive: bool = False
+
+
+class JudgeClaim(BaseModel):
+    dimension: Literal["preference", "habit", "goal", "fact", "experience"]
+    claim_key: str | None = None
+    text: str
+    value: dict | None = None
+    aliases: list[str] = Field(default_factory=list)
+    evidence: str = ""
+    confidence: Confidence = "high"
+    sensitive: bool = False
+    scope: Literal["personal", "project"] = "personal"
+
+
+class JudgeOutput(BaseModel):
+    model_config = {"extra": "forbid"}
+    updates: list[JudgeUpdate] = Field(default_factory=list)
+    clarifications: list[Clarification] = Field(default_factory=list)
+    profile_claims: list[JudgeClaim] = Field(default_factory=list)
+    reply_notes: str = ""

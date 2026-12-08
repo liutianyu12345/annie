@@ -45,9 +45,18 @@ class Harness:
         self.tmp = tmp
         self.fake = FakeModelClient()
         self.app = create_app(data_dir=tmp / "data", model_client=self.fake)
+        self.app.state.store.data["extraction_mode"] = "sync_fallback"
         self.conn = self.app.state.conn
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app), base_url="http://eval")
+
+    async def ev(self, tid):
+        d = (await self.client.get(f"/api/threads/{tid}/messages")).json()
+        return d["events"][-1] if d["events"] else None
+
+    async def turn(self, tid):
+        d = (await self.client.get(f"/api/threads/{tid}/messages")).json()
+        return d["turns"][-1] if d["turns"] else None
 
     async def aclose(self):
         await self.client.aclose()
@@ -101,10 +110,10 @@ def find(mem, kind, key=None):
 async def e01(h, rec):
     p, _ = await h.new_project()
     ta, tb = await h.new_thread(p["id"]), await h.new_thread(p["id"])
-    await h.send(ta["id"], "先做登录", {"reply_text": "好", "updates": [
+    await h.send(ta["id"], "先做登录", {"updates": [
         task_out("login", "登录", "doing", "先做登录"),
         {"kind": "focus", "value": {"task_key": "login"}, "evidence": "先做登录"}]})
-    await h.send(tb["id"], "接下来先做 CSV 导出", {"reply_text": "好", "updates": [
+    await h.send(tb["id"], "接下来先做 CSV 导出", {"updates": [
         task_out("csv", "CSV 导出", "todo", "CSV 导出"),
         {"kind": "focus", "value": {"task_key": "csv"}, "evidence": "CSV 导出"}]})
     mem = await h.memories(p["id"])
@@ -118,10 +127,10 @@ async def e01(h, rec):
 async def e02(h, rec):
     p, _ = await h.new_project()
     ta, tb = await h.new_thread(p["id"]), await h.new_thread(p["id"])
-    await h.send(ta["id"], "导出格式确定为 CSV", {"reply_text": "已记录", "updates": [
+    await h.send(ta["id"], "导出格式确定为 CSV", {"updates": [
         {"kind": "decision", "item_key": "fmt", "value": {"text": "导出格式为 CSV"},
          "evidence": "导出格式确定为 CSV"}]})
-    await h.send(tb["id"], "更正：导出格式改为 PDF，因为需要排版", {"reply_text": "已更正", "updates": [
+    await h.send(tb["id"], "更正：导出格式改为 PDF，因为需要排版", {"updates": [
         {"kind": "decision", "item_key": "fmt",
          "value": {"text": "导出格式为 PDF", "reason": "需要排版"},
          "evidence": "导出格式改为 PDF"}]})
@@ -135,7 +144,7 @@ async def e02(h, rec):
 async def e03(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "先做登录", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "先做登录", {"updates": [
         task_out("login", "登录", "doing", "先做登录")]})
     h.conn.close()
     app2 = create_app(data_dir=h.tmp / "data", model_client=h.fake)
@@ -143,10 +152,11 @@ async def e03(h, rec):
     mem = (await c2.get(f"/api/projects/{p['id']}/memories")).json()
     ck(rec, "重启后读到最新任务", find(mem, "task", "login")["value"]["status"] == "doing")
     t2 = (await c2.post(f"/api/projects/{p['id']}/threads")).json()
-    h.fake.push({"reply_text": "当前在做登录。", "updates": []})
+    h.fake.push({"updates": []})
     r = await c2.post(f"/api/threads/{t2['id']}/messages",
                       json={"request_id": rid(), "content": "现在做到哪了"})
-    ck(rec, "新会话可回答当前状态", r.json()["result"]["status"] == "noop")
+    d = (await c2.get(f"/api/threads/{t2['id']}/messages")).json()
+    ck(rec, "新会话可回答当前状态", d["turns"][-1]["status"] == "judged")
     await c2.aclose()
     app2.state.conn.close()
 
@@ -154,13 +164,13 @@ async def e03(h, rec):
 async def e04(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "先做登录", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "先做登录", {"updates": [
         {"kind": "decision", "item_key": "order", "value": {"text": "先做登录"},
          "evidence": "先做登录"}]})
     await asyncio.sleep(0.005)
     t1 = ms.now_ms()
     await asyncio.sleep(0.005)
-    await h.send(t["id"], "改为先做导出", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "改为先做导出", {"updates": [
         {"kind": "decision", "item_key": "order", "value": {"text": "先做导出"},
          "evidence": "先做导出"}]})
     old = (await h.client.get(f"/api/projects/{p['id']}/memories?at={t1}")).json()
@@ -172,7 +182,7 @@ async def e04(h, rec):
 async def e05(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "先做登录，因为依赖最少", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "先做登录，因为依赖最少", {"updates": [
         {"kind": "decision", "item_key": "order",
          "value": {"text": "先做登录", "reason": "依赖最少"}, "evidence": "先做登录"}]})
     mem = await h.memories(p["id"])
@@ -186,15 +196,15 @@ async def e05(h, rec):
 async def e06(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "先做登录", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "先做登录", {"updates": [
         task_out("login", "登录", "doing", "先做登录"),
         {"kind": "focus", "value": {"task_key": "login"}, "evidence": "先做登录"}]})
     mem = await h.memories(p["id"])
     login = find(mem, "task", "login")
-    r = await h.send(t["id"], "登录完成了", {"reply_text": "已更新", "updates": [
+    res = await h.send(t["id"], "登录完成了", {"updates": [
         {"kind": "task", "item_id": login["id"], "value": {"status": "done"},
          "evidence": "登录完成了"}]})
-    ck(rec, "登录变为完成", r.json()["result"]["status"] == "applied")
+    ck(rec, "登录变为完成", (await h.ev(t["id"]))["status"] == "applied")
     mem2 = await h.memories(p["id"])
     ck(rec, "优先事项同次清空", find(mem2, "focus")["value"]["task_id"] is None)
 
@@ -202,12 +212,12 @@ async def e06(h, rec):
 async def e07(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "先做登录", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "先做登录", {"updates": [
         task_out("login", "登录", "doing", "先做登录"),
         {"kind": "focus", "value": {"task_key": "login"}, "evidence": "先做登录"}]})
     mem = await h.memories(p["id"])
     login = find(mem, "task", "login")
-    await h.send(t["id"], "登录完成了，接下来先做 CSV 导出", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "登录完成了，接下来先做 CSV 导出", {"updates": [
         {"kind": "task", "item_id": login["id"], "value": {"status": "done"},
          "evidence": "登录完成了"},
         task_out("csv", "CSV 导出", "todo", "CSV 导出"),
@@ -220,9 +230,8 @@ async def e07(h, rec):
 async def e08(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    r = await h.send(t["id"], "我可能会加个 Excel 导出",
-                     {"reply_text": "可以先讨论这项设想。", "updates": []})
-    ck(rec, "临时设想不写入记忆", r.json()["result"]["status"] == "noop")
+    r = await h.send(t["id"], "我可能会加个 Excel 导出", {"updates": []})
+    ck(rec, "临时设想不写入记忆", (await h.turn(t["id"]))["status"] == "judged")
     mem = await h.memories(p["id"])
     ck(rec, "记忆视图无新增", mem["items"] == [])
 
@@ -231,13 +240,13 @@ async def e09(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
     await h.send(t["id"], "所有项目的周报以后按完成、阻塞、下一步写",
-                 {"reply_text": "已保存个人默认", "updates": [
+                 {"updates": [
                      {"kind": "report_preference", "scope": "personal",
                       "value": {"sections": ["已完成", "阻塞", "下一步"]},
                       "evidence": "所有项目的周报"}]})
     mem = await h.memories(p["id"])
     ck(rec, "个人默认偏好生效", mem["effective_report_preference"]["project_id"] is None)
-    await h.send(t["id"], "这个项目周报加一栏风险", {"reply_text": "已保存项目偏好", "updates": [
+    await h.send(t["id"], "这个项目周报加一栏风险", {"updates": [
         {"kind": "report_preference",
          "value": {"sections": ["已完成", "阻塞", "下一步", "风险"]},
          "evidence": "这个项目周报"}]})
@@ -250,7 +259,7 @@ async def e10(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
     await h.send(t["id"], "先做登录，之后做 CSV 导出和 PDF 导出",
-                 {"reply_text": "已记录", "updates": [
+                 {"updates": [
                      task_out("login", "登录", "doing", "先做登录"),
                      task_out("csv", "CSV 导出", "todo", "CSV 导出"),
                      task_out("pdf", "PDF 导出", "todo", "PDF 导出"),
@@ -259,29 +268,29 @@ async def e10(h, rec):
     login, csv, pdf = (find(mem, "task", k) for k in ("login", "csv", "pdf"))
 
     def ambiguous(payload):
-        return {"reply_text": "已更新登录为完成。接下来做 CSV 导出，还是 PDF 导出？",
-                "updates": [{"kind": "task", "item_id": login["id"],
+        return {"updates": [{"kind": "task", "item_id": login["id"],
                              "value": {"status": "done"}, "evidence": "登录完成了"}],
-                "clarification": {"question": "接下来做 CSV 导出，还是 PDF 导出？",
-                                  "options": [{"item_id": csv["id"], "label": "CSV 导出"},
-                                              {"item_id": pdf["id"], "label": "PDF 导出"}],
-                                  "kind": "focus_target"}}
+                "clarifications": [{"question": "接下来做 CSV 导出，还是 PDF 导出？",
+                                    "options": [{"item_id": csv["id"], "label": "CSV 导出"},
+                                                {"item_id": pdf["id"], "label": "PDF 导出"}],
+                                    "kind": "focus_target"}]}
     r = await h.send(t["id"], "登录完成了，接下来做导出", ambiguous)
-    res = r.json()["result"]
-    ck(rec, "明确项先保存", res["status"] == "needs_clarification"
+    ev = await h.ev(t["id"])
+    res = ev["result"]
+    ck(rec, "明确项先保存", ev["status"] == "needs_clarification"
        and any(a["kind"] == "task" for a in res["applied"]))
     ck(rec, "追问给出两个已知选项", len(res["clarification"]["options"]) == 2)
     rec["clarification"] = True
-    rec["_ids"] = (r.json()["event"]["id"], csv["id"], pdf["id"], t["id"])
+    rec["_ids"] = (ev["id"], csv["id"], pdf["id"], t["id"])
 
 
 async def e11(h, rec):
     await e10(h, rec)
     orig_id, csv_id, pdf_id, tid = rec["_ids"]
-    r = await h.send(tid, "CSV 导出", {"reply_text": "已设为优先", "updates": [
+    r = await h.send(tid, "CSV 导出", {"updates": [
         {"kind": "focus", "value": {"task_id": csv_id}, "evidence": "CSV 导出"}]},
         reply_to=orig_id)
-    res = r.json()["result"]
+    res = (await h.ev(tid))["result"]
     ck(rec, "补答生效", res["status"] == "applied")
     ck(rec, "原问题标记resolved", res.get("resolved_event_id") == orig_id)
     mem = await h.memories((await h.client.get("/api/projects")).json()["projects"][0]["id"])
@@ -293,23 +302,23 @@ async def e11(h, rec):
 async def e12(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "建任务A和任务B", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "建任务A和任务B", {"updates": [
         task_out("a", "任务A", "todo", "任务A"), task_out("b", "任务B", "todo", "任务B")]})
     mem = await h.memories(p["id"])
     ia, ib = find(mem, "task", "a"), find(mem, "task", "b")
-    r = await h.send(t["id"], "接下来做一个任务", {"reply_text": "做哪个？", "updates": [],
-        "clarification": {"question": "接下来做任务A还是任务B？",
-                          "options": [{"item_id": ia["id"], "label": "任务A"},
-                                      {"item_id": ib["id"], "label": "任务B"}],
-                          "kind": "focus_target"}})
+    r = await h.send(t["id"], "接下来做一个任务", {"updates": [],
+        "clarifications": [{"question": "接下来做任务A还是任务B？",
+                           "options": [{"item_id": ia["id"], "label": "任务A"},
+                                       {"item_id": ib["id"], "label": "任务B"}],
+                           "kind": "focus_target"}]})
     orig = r.json()["event"]["id"]
-    await h.send(t["id"], "取消任务A", {"reply_text": "已取消", "updates": [
+    await h.send(t["id"], "取消任务A", {"updates": [
         {"kind": "task", "item_id": ia["id"], "value": {"status": "cancelled"},
          "evidence": "取消任务A"}]})
-    r2 = await h.send(t["id"], "任务A", {"reply_text": "设为优先", "updates": [
+    r2 = await h.send(t["id"], "任务A", {"updates": [
         {"kind": "focus", "value": {"task_id": ia["id"]}, "evidence": "任务A"}]},
         reply_to=orig)
-    res = r2.json()["result"]
+    res = (await h.ev(t["id"]))["result"]
     ck(rec, "目标已变化时提供最新情况", res["status"] == "needs_clarification"
        and "已取消" in res["clarification"]["question"])
     ck(rec, "选项剔除不可用任务", all(o["item_id"] != ia["id"]
@@ -321,7 +330,7 @@ async def e13(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
     request_id = rid()
-    out = {"reply_text": "已记录", "updates": [task_out("x", "任务X", "todo", "任务X")]}
+    out = {"updates": [task_out("x", "任务X", "todo", "任务X")]}
     r1 = await h.send(t["id"], "建任务X", out, request_id=request_id)
     r2 = await h.send(t["id"], "建任务X", out, request_id=request_id)
     ck(rec, "重放复用回执", r2.json()["replayed"] is True
@@ -334,7 +343,7 @@ async def e13(h, rec):
 async def e14(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "建决定", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "建决定", {"updates": [
         {"kind": "decision", "item_key": "d", "value": {"text": "旧决定"}, "evidence": "建决定"}]})
     mem = await h.memories(p["id"])
     item = find(mem, "decision", "d")
@@ -350,7 +359,7 @@ async def e14(h, rec):
 async def e15(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "建决定", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "建决定", {"updates": [
         {"kind": "decision", "item_key": "d", "value": {"text": "v1"}, "evidence": "建决定"}]})
     mem = await h.memories(p["id"])
     item = find(mem, "decision", "d")
@@ -368,7 +377,7 @@ async def e15(h, rec):
 async def e16(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "建决定", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "建决定", {"updates": [
         {"kind": "decision", "item_key": "d", "value": {"text": "旧"}, "evidence": "建决定"}]})
     mem = await h.memories(p["id"])
     item = find(mem, "decision", "d")
@@ -385,9 +394,9 @@ async def e17(h, rec):
     pa, _ = await h.new_project("项目A")
     pb, _ = await h.new_project("项目B")
     ta, tb = await h.new_thread(pa["id"]), await h.new_thread(pb["id"])
-    await h.send(ta["id"], "登录完成了", {"reply_text": "好", "updates": [
+    await h.send(ta["id"], "登录完成了", {"updates": [
         task_out("login", "登录", "done", "登录完成了")]})
-    await h.send(tb["id"], "登录还在做", {"reply_text": "好", "updates": [
+    await h.send(tb["id"], "登录还在做", {"updates": [
         task_out("login", "登录", "doing", "登录还在做")]})
     ma, mb = await h.memories(pa["id"]), await h.memories(pb["id"])
     ck(rec, "同名任务互不影响", find(ma, "task", "login")["value"]["status"] == "done"
@@ -414,7 +423,7 @@ async def e18(h, rec):
 async def e19(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
-    await h.send(t["id"], "登录完成了，导出格式确定为 CSV", {"reply_text": "好", "updates": [
+    await h.send(t["id"], "登录完成了，导出格式确定为 CSV", {"updates": [
         task_out("login", "登录", "done", "登录完成了", completed_on="2026-12-02"),
         {"kind": "decision", "item_key": "fmt",
          "value": {"text": "导出格式为 CSV", "reason": "表格分析"}, "evidence": "导出格式确定为 CSV"}]})
@@ -462,7 +471,7 @@ async def e22(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
     request_id = rid()
-    out = {"reply_text": "已记录", "updates": [task_out("x", "任务X", "todo", "任务X")]}
+    out = {"updates": [task_out("x", "任务X", "todo", "任务X")]}
     for code, msg in (("auth_error", "模型服务拒绝了认证或访问请求"),
                       ("rate_limited", "模型服务暂时无法完成请求"),
                       ("timeout", "模型服务响应超时")):
@@ -481,7 +490,7 @@ async def e23(h, rec):
     p, _ = await h.new_project()
     t = await h.new_thread(p["id"])
     r = await h.send(t["id"], "记录决定", {"unexpected": "shape"})
-    ck(rec, "无效结构化输出拒绝写入", r.json()["result"]["last_error"]["code"] == "invalid_output")
+    ck(rec, "无效结构化输出拒绝写入", (await h.turn(t["id"]))["status"] == "failed")
     mem = await h.memories(p["id"])
     ck(rec, "无成功写入回执", mem["items"] == [])
 

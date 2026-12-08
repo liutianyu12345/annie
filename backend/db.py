@@ -90,6 +90,126 @@ CREATE INDEX IF NOT EXISTS idx_versions_item ON memory_versions (item_id, versio
 CREATE INDEX IF NOT EXISTS idx_events_project ON memory_events (project_id);
 """
 
+# V2 增量表（turns / 审核 / 画像 / 计量），见 docs/V2记忆模型计量升级实施文档.md
+SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS app_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id        INTEGER NOT NULL REFERENCES threads(id),
+    request_id       TEXT NOT NULL,
+    reply_message_id INTEGER,
+    event_id         INTEGER REFERENCES memory_events(id),
+    status           TEXT NOT NULL CHECK (status IN ('replied', 'judging', 'judged', 'failed')),
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_review (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id         INTEGER REFERENCES turns(id),
+    project_id      INTEGER,
+    payload_json    TEXT NOT NULL,
+    evidence_json   TEXT NOT NULL DEFAULT '[]',
+    pending_reason  TEXT NOT NULL,
+    suppression_key TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'edited')),
+    result_ref      TEXT,
+    created_at      INTEGER NOT NULL,
+    reviewed_at     INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS profile_claims (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope               TEXT NOT NULL CHECK (scope IN ('personal', 'project')),
+    scope_ref           TEXT NOT NULL DEFAULT '',
+    dimension           TEXT NOT NULL CHECK (dimension IN
+        ('preference', 'habit', 'goal', 'fact', 'experience')),
+    claim_key           TEXT NOT NULL,
+    text                TEXT NOT NULL,
+    value_json          TEXT NOT NULL DEFAULT 'null',
+    aliases_json        TEXT NOT NULL DEFAULT '[]',
+    status              TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'archived')),
+    protected           INTEGER NOT NULL DEFAULT 0,
+    superseded_by       INTEGER,
+    effective_frequency INTEGER NOT NULL DEFAULT 0,
+    created_at          INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS profile_current_slot
+    ON profile_claims (scope, scope_ref, dimension, claim_key) WHERE status = 'active';
+
+CREATE TABLE IF NOT EXISTS profile_versions (
+    claim_id    INTEGER NOT NULL REFERENCES profile_claims(id),
+    version     INTEGER NOT NULL,
+    source_kind TEXT NOT NULL CHECK (source_kind IN ('judge', 'review', 'panel')),
+    source_ref  INTEGER,
+    value_json  TEXT NOT NULL,
+    valid_from  INTEGER NOT NULL,
+    valid_to    INTEGER,
+    PRIMARY KEY (claim_id, version)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS profile_one_current
+    ON profile_versions (claim_id) WHERE valid_to IS NULL;
+
+CREATE TABLE IF NOT EXISTS profile_evidence (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id   INTEGER NOT NULL REFERENCES profile_claims(id),
+    message_id INTEGER REFERENCES messages(id),
+    quote      TEXT NOT NULL,
+    qualified  INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS profile_reinforcements (
+    claim_id  INTEGER NOT NULL REFERENCES profile_claims(id),
+    thread_id INTEGER NOT NULL REFERENCES threads(id),
+    PRIMARY KEY (claim_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS model_calls (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id           INTEGER,
+    thread_id         INTEGER,
+    run_id            INTEGER,
+    role              TEXT NOT NULL,
+    provider_id       TEXT,
+    model             TEXT,
+    input_tokens      INTEGER NOT NULL DEFAULT 0,
+    output_tokens     INTEGER NOT NULL DEFAULT 0,
+    total_tokens      INTEGER NOT NULL DEFAULT 0,
+    cached_tokens     INTEGER,
+    cache_write_tokens INTEGER,
+    seconds           REAL NOT NULL DEFAULT 0,
+    usage_reported    INTEGER NOT NULL DEFAULT 0,
+    error_code        TEXT,
+    created_at        INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns (thread_id);
+CREATE INDEX IF NOT EXISTS idx_review_status ON memory_review (status);
+CREATE INDEX IF NOT EXISTS idx_calls_thread ON model_calls (thread_id);
+CREATE INDEX IF NOT EXISTS idx_calls_created ON model_calls (created_at);
+"""
+
+FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS profile_search USING fts5(
+    claim_id UNINDEXED, terms, tokenize='unicode61'
+);
+"""
+
+
+def fts5_available(conn) -> bool:
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS _fts_probe USING fts5(x)")
+        conn.execute("DROP TABLE _fts_probe")
+        return True
+    except sqlite3.OperationalError:
+        return False
+
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=30, isolation_level=None,
@@ -104,8 +224,35 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 def init_db(db_path: str | Path) -> None:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # V2 迁移：已有旧库且无 storage_version 时先备份并验证（仿 slothy 存储核验）
+    if path.exists() and path.stat().st_size > 0:
+        probe = connect(path)
+        try:
+            has_meta = probe.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='app_meta'"
+            ).fetchone()
+            ver = None
+            if has_meta:
+                row = probe.execute(
+                    "SELECT value FROM app_meta WHERE key='storage_version'").fetchone()
+                ver = row["value"] if row else None
+            if ver is None:
+                backup = path.with_name(path.name + ".backup-v1")
+                if not backup.exists():
+                    import shutil
+                    shutil.copy2(path, backup)
+                    if not backup.exists() or backup.stat().st_size == 0:
+                        raise RuntimeError("迁移备份失败，拒绝升级")
+        finally:
+            probe.close()
     conn = connect(path)
     try:
         conn.executescript(SCHEMA)
+        conn.executescript(SCHEMA_V2)
+        if fts5_available(conn):
+            conn.executescript(FTS_SCHEMA)
+        conn.execute(
+            "INSERT INTO app_meta(key, value) VALUES('storage_version', '2') "
+            "ON CONFLICT(key) DO UPDATE SET value='2'")
     finally:
         conn.close()

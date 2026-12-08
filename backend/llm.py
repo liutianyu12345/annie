@@ -76,16 +76,41 @@ def parse_json_content(content: str) -> dict:
 
 class ModelClient:
     def __init__(self, config: ModelConfig, max_retries: int = 2,
-                 timeout: float = 60.0, client=None):
+                 timeout: float = 60.0, client=None, metering=None, provider_id=None):
         self.config = config
         self.max_retries = max_retries
         self.timeout = timeout
+        self.metering = metering
+        self.provider_id = provider_id
         self._client = client
         if self._client is None and config.ready:
             self._client = AsyncOpenAI(
                 base_url=config.base_url, api_key=config.api_key,
                 timeout=timeout, max_retries=0,
             )
+
+    def _record(self, meta: dict | None, usage, seconds: float, error_code=None):
+        if self.metering is None or meta is None:
+            return
+        self.metering.record(role=meta.get("role", "reply"),
+                             provider_id=self.provider_id or meta.get("provider_id"),
+                             model=self.config.model, usage=usage, seconds=seconds,
+                             turn_id=meta.get("turn_id"), thread_id=meta.get("thread_id"),
+                             run_id=meta.get("run_id"), error_code=error_code)
+
+    @staticmethod
+    def _usage(resp):
+        u = getattr(resp, "usage", None)
+        if u is None:
+            return None
+        cached = None
+        det = getattr(u, "prompt_tokens_details", None)
+        if det is not None:
+            cached = getattr(det, "cached_tokens", None)
+        return {"input_tokens": getattr(u, "prompt_tokens", 0) or 0,
+                "output_tokens": getattr(u, "completion_tokens", 0) or 0,
+                "total_tokens": getattr(u, "total_tokens", 0) or 0,
+                "cached_tokens": cached}
 
     async def _call(self, messages: list[dict], *, max_tokens: int = 2000,
                     json_mode: bool = False):
@@ -96,7 +121,8 @@ class ModelClient:
         return await self._client.chat.completions.create(**kwargs)
 
     async def complete_json(self, system: str, user: str, *,
-                            task_id: str | None = None, max_tokens: int = 2000) -> dict:
+                            task_id: str | None = None, max_tokens: int = 2000,
+                            meta: dict | None = None) -> dict:
         if not self.config.ready or self._client is None:
             raise ServiceError("config_missing", "模型配置还未就绪，请补齐 API 地址、API Key 和模型标识后重启后端。", 503)
         messages = [{"role": "system", "content": system},
@@ -107,6 +133,7 @@ class ModelClient:
             try:
                 resp = await self._call(messages, max_tokens=max_tokens, json_mode=True)
                 data = parse_json_content(resp.choices[0].message.content or "")
+                self._record(meta, self._usage(resp), time.monotonic() - start)
                 logger.info("model ok task=%s attempt=%d ms=%d",
                             task_id, attempt, int((time.monotonic() - start) * 1000))
                 return data
@@ -114,8 +141,35 @@ class ModelClient:
                 last = e
             except Exception as exc:  # openai SDK 异常
                 last = _map_openai_error(exc)
+            self._record(meta, None, time.monotonic() - start, error_code=last.code)
             logger.warning("model fail task=%s attempt=%d code=%s ms=%d",
                            task_id, attempt, last.code, int((time.monotonic() - start) * 1000))
+            if last.payload.get("retryable", last.code in RETRYABLE_CODES) \
+                    and attempt < self.max_retries:
+                await asyncio.sleep(0.5 * (2 ** attempt))
+                continue
+            raise last
+        raise last  # pragma: no cover
+
+    async def complete_text(self, system: str, user: str, *,
+                            task_id: str | None = None, max_tokens: int = 2000,
+                            meta: dict | None = None) -> str:
+        """自由文本回复（V2 回复路径，不强制 JSON）。"""
+        if not self.config.ready or self._client is None:
+            raise ServiceError("config_missing", "模型配置还未就绪，请在设置中配置服务商。", 503)
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": user}]
+        last: ServiceError | None = None
+        for attempt in range(self.max_retries + 1):
+            start = time.monotonic()
+            try:
+                resp = await self._call(messages, max_tokens=max_tokens, json_mode=False)
+                text = resp.choices[0].message.content or ""
+                self._record(meta, self._usage(resp), time.monotonic() - start)
+                return text
+            except Exception as exc:
+                last = _map_openai_error(exc)
+            self._record(meta, None, time.monotonic() - start, error_code=last.code)
             if last.payload.get("retryable", last.code in RETRYABLE_CODES) \
                     and attempt < self.max_retries:
                 await asyncio.sleep(0.5 * (2 ** attempt))

@@ -1,4 +1,4 @@
-# 启动 Continuum 本地后端（读取 .env，自动选择可用 Python）
+﻿# 启动 Continuum 本地后端（读取 .env，自动选择可用 Python）
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root

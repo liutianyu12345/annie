@@ -2,6 +2,33 @@
 
 本文件记录 ANNIE（安妮）的版本发布说明与变更。格式参考 Keep a Changelog。
 
+## 0.2.0 - 2026-12-08
+
+### 发布说明
+
+V2：仿 slothy 的记忆双层架构、回复/提取分离、多 Provider 模型配置与切换、全量消费计量；修复图一 invalid_output 错误链。实施基准见 [V2记忆模型计量升级实施文档](docs/V2记忆模型计量升级实施文档.md)。
+
+- **回复/提取分离**：聊天回复自由文本（根除「输出不是合法 JSON」类错误）；后台 judge 异步提取记忆/画像/澄清，SSE 推送；judge 失败不影响回复，提供「重试提取」；`extraction_mode=sync_fallback` 回滚开关。
+- **记忆双层**：项目记忆（task/focus/decision/report_preference）保留全部 V1 语义；新增个人画像层（preference/habit/goal/fact/experience）claim＋证据＋作用域＋不可变版本＋按会话强化 `f/(f+4)`＋FTS5 相关检索＋上下文监控（注入/未召回原因）。
+- **审核队列**：可靠且有证据自动写入；低置信/敏感/全人工模式待审；批准/编辑后批准走同一记忆服务；拒绝防复活。
+- **多 Provider**：内置模板（DeepSeek/OpenAI/Anthropic/Kimi/Qwen/MiMo）＋自定义；模型列表与上下文窗口；密钥 **DPAPI 加密落盘**、API 仅掩码；composer 模型 picker；回复/judge/周报证据/周报草稿按角色选模型；`.env` 一次性导入；首启引导（桌面端）。
+- **消费计量**：每调用 usage（含厂商 cached tokens、`usage_reported` 标志）＋耗时＋角色＋模型落库；消息用量行、会话统计、计量页（按日/按模型柱状＋输入构成环图＋可展开明细）；费用仅配置单价后显示。
+- **修复**：重试原地更新不追加重复错误气泡；会话标题取首条用户消息；judge 形状校验（extra forbid）＋一次修复重试。
+- **迁移**：V1 库升级前自动备份并验证（`agent.db.backup-v1`），存储版本核验。
+- **打包**：PyInstaller 自包含后端 exe＋electron-builder NSIS 安装包（`ANNIE-Setup-0.2.0.exe`，目标机无需 Python）；构建脚本 `build-backend.ps1` / `build-installer.ps1` 与 [打包说明](docs/打包说明.md)。
+- **仓库更名**：`project-continuum` → [`liutianyu12345/annie`](https://github.com/liutianyu12345/annie)，文档同步。
+
+### 质量
+
+- pytest 67/67（含 V2 专项 10 例）；评测 23/23 用例、52/52 断言、引用正确率 100%。
+- 桌面端 V2 UI 与 GUI 回归见 [ANNIE验收记录](docs/ANNIE验收记录.md)（0.2.0 增补）。
+
+### 已知限制
+
+- 概念图谱/一跳关联、embedding、Anthropic 原生协议、流式 stream_usage、会话级模型固定、启动访问令牌列二期。
+- DPAPI 绑定当前 Windows 用户；换机需重填密钥。
+- 每轮 2 次模型调用（回复＋judge），计量页可见；judge 可配置更便宜的角色模型。
+
 ## 0.1.0 - 2026-12-08
 
 ### 发布说明

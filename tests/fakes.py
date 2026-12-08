@@ -22,8 +22,10 @@ class FakeModelClient:
     def push(self, response):
         self.responses.append(response)
 
-    async def complete_json(self, system: str, user: str, *, task_id=None, max_tokens=2000):
-        self.calls.append({"system": system, "user": user, "task_id": task_id})
+    async def complete_json(self, system: str, user: str, *, task_id=None, max_tokens=2000,
+                            meta=None):
+        self.calls.append({"system": system, "user": user, "task_id": task_id,
+                           "kind": "json", "meta": meta})
         if not self.responses:
             raise AssertionError("FakeModelClient 没有更多脚本化响应")
         r = self.responses.pop(0)
@@ -36,6 +38,17 @@ class FakeModelClient:
                 out = await out
             return out
         return r
+
+    async def complete_text(self, system: str, user: str, *, task_id=None, max_tokens=2000,
+                            meta=None):
+        """V2 回复路径：队列头为 str 时消费，否则返回默认回复（不消费 judge 脚本）。"""
+        self.calls.append({"system": system, "user": user, "task_id": task_id,
+                           "kind": "text", "meta": meta})
+        if self.responses and isinstance(self.responses[0], str):
+            return self.responses.pop(0)
+        if self.responses and isinstance(self.responses[0], Exception):
+            raise self.responses.pop(0)
+        return "收到。"
 
     async def check(self):
         return self.check_result

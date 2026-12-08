@@ -88,3 +88,36 @@ G:\anaconda3\python.exe tests/mock_model_server.py      # 另开终端
 G:\anaconda3\python.exe tests/gui_regression.py         # 8 步业务回归
 G:\anaconda3\python.exe -m pytest tests/                # 后端回归
 ```
+
+## 10. 0.2.0 V2 升级验收（2026-12-08）
+
+基准：[V2记忆模型计量升级实施文档](./V2记忆模型计量升级实施文档.md)。
+
+| 项目 | 结果 |
+| --- | --- |
+| 后端 pytest（含 V2 专项 10 例） | **67/67 PASS** |
+| 评测 run_eval | **23/23 用例、52/52 断言、引用 2/2** |
+| GUI 业务回归（mock 模型 HTTP 全链路，隔离数据目录） | **8/8 PASS**（澄清补答关联、轨迹、抽屉、记忆历史、周报引用、连接检查、限流重试沿用原 request_id 且仅一个版本） |
+| ANNIE 布局锚点（1440×900 DOM 真值） | 7/7 PASS（菜单 40／侧栏 248／标签 163.4／820 列／摘要 66） |
+| 主题切换状态保留 | PASS（草稿/抽屉/滚动/标签不变） |
+| WCAG 对比度 | PASS |
+| 迁移备份 | V1 库升级前生成并验证 `agent.db.backup-v1` |
+
+V2 截图存档：`assets/v2-chat.png`（picker＋优先事项摘要）、`assets/v2-config.png`（provider 编辑器：掩码/启用/角色覆盖/DPAPI 说明）、`assets/v2-usage-data.png`（堆叠柱/按模型柱/环图/单价估算/明细展开）。
+
+### 本轮发现并修复的问题
+
+1. **图一 invalid_output 根因**：V1 对每条消息强制 JSON 提取；V2 回复自由文本＋后台 judge 根除；judge 形状校验 extra=forbid＋一次修复重试；judge 任务加未预期异常兜底（不允许静默卡 judging）。
+2. **回复失败误显示「重试提取」**：桌面端按 `turn.reply_message_id` 区分回复失败（重试原请求）与提取失败（重试提取）。
+3. **回归消耗真实凭据风险**：main.js loadDotEnv 以 `.env` 覆盖进程 env，导致 GUI 回归一度命中真实 DeepSeek 配置；新增 dev-only `CONTINUUM_IGNORE_DOTENV` 钩子，回归强制隔离（用户真实 `.env` 保留不动）。
+4. **截图偶发空 PNG**：capture 钩子加非空重试＋捕获前双 rAF 强制重绘。
+5. mock 服务路由：judge/reply/evidence/draft 按 system 与 payload 精确分流（Skill 正文含「资料 Agent」字样曾误截 draft 请求）。
+
+### 遗留与人工项
+
+- 概念图谱/一跳、embedding、Anthropic 原生协议、流式 stream_usage、会话级模型固定、启动访问令牌：二期。
+- 异步澄清 ≤2s 可见性已在 GUI 回归 R2 以 3s 等待覆盖；真实模型下的 judge 质量依赖用户配置的服务。
+- 单价编辑器预填来自会话态（重启后预填为空但后端单价仍生效）——已知小瑕疵，列二期打磨。
+- **打包**：`ANNIE-Setup-0.2.0.exe`（123.9 MB，内置 84.9 MB 自包含后端 exe，目标机无需 Python）已构建并通过安装冒烟；详见 [打包说明](./打包说明.md)。安装包二进制不入库。
+- **仓库更名**：`project-continuum` → [`liutianyu12345/annie`](https://github.com/liutianyu12345/annie)，README/CHANGELOG/打包说明已同步，本地 remote 已更新。
+- 0.2.0 变更已提交并推送（见 CHANGELOG）。

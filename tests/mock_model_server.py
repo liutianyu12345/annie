@@ -22,13 +22,10 @@ RATE_COUNT: dict[str, int] = {}
 
 
 def chat_response(payload: dict) -> dict:
+    """judge 路径的结构化输出。"""
     msg = payload.get("user_message", "")
     if "限流演示" in msg:
-        n = RATE_COUNT.get(msg, 0) + 1
-        RATE_COUNT[msg] = n
-        if n <= 3:
-            return {"__status": 429}
-        return {"reply_text": "已记录限流演示任务。", "updates": [
+        return {"updates": [
             {"kind": "task", "item_key": "rate-demo", "value": {"title": "限流演示"},
              "evidence": "限流演示"}]}
     if payload.get("reply_context") and "CSV" in msg:
@@ -36,9 +33,9 @@ def chat_response(payload: dict) -> dict:
                  if m["kind"] == "task"}
         csv = tasks.get("csv-export")
         if csv:
-            return {"reply_text": "已将 CSV 导出设为当前优先事项。", "updates": [
+            return {"updates": [
                 {"kind": "focus", "value": {"task_id": csv["id"]}, "evidence": "CSV"}]}
-    return {"reply_text": "收到。", "updates": []}
+    return {"updates": []}
 
 
 def evidence_response(payload: dict) -> dict:
@@ -101,12 +98,24 @@ class Handler(BaseHTTPRequestHandler):
         else:
             system = messages[0]["content"]
             user = json.loads(messages[1]["content"])
-            if "pool" in user and "sections" in user:
+            if "记忆 judge" in system:
+                out = chat_response(user)
+            elif "pool" in user and "sections" in user:
                 out = draft_response(user)
             elif "资料 Agent" in system:
                 out = evidence_response(user)
             else:
-                out = chat_response(user)
+                # V2 回复路径：自由文本；限流演示内容在回复调用上失败
+                msg = user.get("user_message", "")
+                if "限流演示" in msg:
+                    n = RATE_COUNT.get(msg, 0) + 1
+                    RATE_COUNT[msg] = n
+                    if n <= 3:
+                        out = {"__status": 429}
+                    else:
+                        out = {"__text": "已记录限流演示任务。"}
+                else:
+                    out = {"__text": "收到。"}
         status = out.pop("__status", 200)
         content = out.pop("__text", None)
         if content is None:

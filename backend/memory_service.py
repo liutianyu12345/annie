@@ -146,7 +146,7 @@ def list_threads(conn, project_id: int) -> list[dict]:
     get_project(conn, project_id)
     rows = conn.execute(
         """SELECT t.*, (SELECT MAX(created_at) FROM messages m WHERE m.thread_id=t.id) AS last_message_at,
-                  (SELECT content FROM messages m WHERE m.thread_id=t.id ORDER BY id DESC LIMIT 1) AS preview
+                  (SELECT content FROM messages m WHERE m.thread_id=t.id ORDER BY id ASC LIMIT 1) AS preview
            FROM threads t WHERE t.project_id=? ORDER BY t.id DESC""",
         (project_id,),
     )

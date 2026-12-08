@@ -7,14 +7,14 @@
 <p align="center"><i>Resume your project across sessions — every update keeps its source.</i></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/source-0.1.0-brightgreen" alt="source 0.1.0">
+  <img src="https://img.shields.io/badge/source-0.2.0-brightgreen" alt="source 0.2.0">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-orange" alt="license MIT"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="python 3.11+">
   <img src="https://img.shields.io/badge/electron-33-9cf" alt="electron 33">
   <img src="https://img.shields.io/badge/platform-Windows-lightgrey" alt="platform Windows">
 </p>
 
-<p align="center"><a href="README.md">中文</a> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><a href="README.md">中文</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="https://github.com/liutianyu12345/annie">Repository</a></p>
 
 ---
 
@@ -25,6 +25,8 @@ ANNIE extracts structured updates only from what you **explicitly state** (tasks
 ## Quick start
 
 ```powershell
+git clone https://github.com/liutianyu12345/annie.git
+cd annie
 G:\anaconda3\python.exe -m pip install -r requirements.txt   # skip if deps present
 Copy-Item .env.example .env                                  # fill BASE_URL / API_KEY / MODEL
 .\start-desktop.ps1                                          # launches backend + desktop

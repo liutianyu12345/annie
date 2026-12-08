@@ -7,7 +7,7 @@
 <p align="center"><i>跨会话接续项目进度，让每一次更新都有来源</i></p>
 
 <p align="center">
-  <a href="#"><img src="https://img.shields.io/badge/source-0.1.0-brightgreen" alt="source 0.1.0"></a>
+  <a href="#"><img src="https://img.shields.io/badge/source-0.2.0-brightgreen" alt="source 0.2.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-orange" alt="license MIT"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="python 3.11+"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/electron-33-9cf" alt="electron 33"></a>
@@ -19,12 +19,14 @@
   <a href="#架构">架构</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#本地-api">API</a> ·
-  <a href="#品牌与主题">品牌</a>
+  <a href="#品牌与主题">品牌</a> ·
+  <a href="https://github.com/liutianyu12345/annie">仓库</a>
 </p>
 
 <p align="center">
-  <a href="#快速开始"><b>运行 ANNIE 0.1.0（Windows x64 · 源码）</b></a> ·
-  <a href="CHANGELOG.md#010---2026-12-08">0.1.0 发布说明</a> ·
+  <a href="docs/打包说明.md"><b>构建 ANNIE 0.2.0 安装包（Windows x64）</b></a> ·
+  <a href="#快速开始">源码运行</a> ·
+  <a href="CHANGELOG.md#020---2026-12-08">0.2.0 发布说明</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
@@ -44,6 +46,15 @@
 | 重放与冲突 | 同请求同输入复用回执；同请求不同输入 409；旧版本提交提示「这条记忆已更新」并保留草稿 |
 | 编辑与归档 | 面板编辑带 `expected_version`；归档追加可追踪版本，历史可回查 |
 | 项目隔离 | 记忆、取证与周报限于当前项目；仅周报偏好支持个人默认作用范围 |
+
+## V2：记忆双层 · 回复/提取分离 · 多 Provider · 消费计量
+
+- **回复/提取分离**：回复自由文本先落库；后台 judge 异步提取（SSE 推送），judge 失败不阻塞回复并可重试提取。
+- **个人画像层**：偏好/习惯/目标/事实/经历 claim＋原文证据＋作用域＋不可变版本；按会话去重强化 `f/(f+4)`；FTS5＋别名相关检索（无 embedding）；上下文监控显示注入与未召回原因；手动编辑与自动学习共用同一服务。
+- **审核队列**：可靠且有证据自动写入；低置信/敏感候选待审（可切全人工）；拒绝防复活。
+- **多 Provider 与切换**：内置模板＋自定义；密钥 DPAPI 加密落盘、API 仅掩码；composer 模型 picker；回复/judge/周报按角色选模型；`.env` 兼容导入。
+- **消费计量**：每调用 usage/耗时/角色/模型落库；消息用量行、会话统计、计量页图表；费用仅配置单价后估算，未报告用量不编造。
+- 详见 [V2 实施文档](docs/V2记忆模型计量升级实施文档.md) 与 [CHANGELOG](CHANGELOG.md)。
 
 ## 周报 Skill 与证据引用
 
@@ -79,6 +90,10 @@ FastAPI 本地后端 ── 主 Agent（LangGraph）── 记忆服务 ── S
 需要 Python 3.11+（本机复用 Anaconda 亦可）与 Node.js 18+。
 
 ```powershell
+# 0) 克隆仓库
+git clone https://github.com/liutianyu12345/annie.git
+cd annie
+
 # 1) 后端依赖（Anaconda 环境已含全部依赖时可跳过）
 G:\anaconda3\python.exe -m pip install -r requirements.txt
 

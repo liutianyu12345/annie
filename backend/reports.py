@@ -128,9 +128,9 @@ def render_report(template: str, *, project_name: str, run_id: int,
 
 
 class ReportManager:
-    def __init__(self, conn, client, skills, exports_dir: str | Path):
+    def __init__(self, conn, registry, skills, exports_dir: str | Path):
         self.conn = conn
-        self.client = client
+        self.registry = registry
         self.skills = skills
         self.exports_dir = Path(exports_dir)
         self._tasks: dict[int, asyncio.Task] = {}
@@ -277,7 +277,7 @@ class ReportState(TypedDict, total=False):
 
 
 def build_report_graph(m: ReportManager):
-    conn, client, skills = m.conn, m.client, m.skills
+    conn, skills = m.conn, m.skills
 
     async def snapshot(state: ReportState) -> dict:
         m.set_step(state["run_id"], "read_memory", "running")
@@ -291,8 +291,10 @@ def build_report_graph(m: ReportManager):
     async def evidence(state: ReportState) -> dict:
         m.set_step(state["run_id"], "gather_evidence", "running")
         result = await run_evidence(
-            client, state["root"], state["start_date"], state["end_date"],
-            goal="为周报取证：任务进展、决定与变更的笔记和 Git 证据")
+            m.registry.client_for("report_evidence"),
+            state["root"], state["start_date"], state["end_date"],
+            goal="为周报取证：任务进展、决定与变更的笔记和 Git 证据",
+            meta={"role": "report_evidence", "run_id": state["run_id"]})
         pool, gaps = build_evidence_pool(result["observations"], state["snapshot"])
         gaps = list(dict.fromkeys(gaps + result["gaps"]))
         m.set_step(state["run_id"], "gather_evidence", "succeeded",
@@ -311,10 +313,11 @@ def build_report_graph(m: ReportManager):
             "pool": state["pool"], "gaps": state["gaps"],
         }
         try:
-            raw = await client.complete_json(
+            raw = await m.registry.client_for("report_draft").complete_json(
                 REPORT_SYSTEM + "\n\n# 周报 Skill 正文\n" + skill["body"],
                 json.dumps(payload, ensure_ascii=False),
-                task_id=f"report:{state['run_id']}")
+                task_id=f"report:{state['run_id']}",
+                meta={"role": "report_draft", "run_id": state["run_id"]})
         except ServiceError as e:
             m.set_step(state["run_id"], "draft", "failed", e.message)
             raise

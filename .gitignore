@@ -7,3 +7,7 @@ dist/
 out/
 *.log
 tests/.regress-data/
+release/
+dist-backend/
+build-pyinstaller/
+build-pyinstaller.log

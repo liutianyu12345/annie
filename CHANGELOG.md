@@ -16,6 +16,7 @@ V2：仿 slothy 的记忆双层架构、回复/提取分离、多 Provider 模�
 - **修复**：重试原地更新不追加重复错误气泡；会话标题取首条用户消息；judge 形状校验（extra forbid）＋一次修复重试。
 - **迁移**：V1 库升级前自动备份并验证（`agent.db.backup-v1`），存储版本核验。
 - **打包**：PyInstaller 自包含后端 exe＋electron-builder NSIS 安装包（`ANNIE-Setup-0.2.0.exe`，目标机无需 Python）；构建脚本 `build-backend.ps1` / `build-installer.ps1` 与 [打包说明](docs/打包说明.md)。
+  - 安装包通过 [GitHub Release v0.2.0](https://github.com/liutianyu12345/annie/releases/tag/v0.2.0) 附件分发（118.2 MiB；SHA-256 `b3705f4f…c872f`，完整值见 Release 页与打包说明）。
 - **仓库更名**：`project-continuum` → [`liutianyu12345/annie`](https://github.com/liutianyu12345/annie)，文档同步。
 
 ### 质量

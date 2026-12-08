@@ -24,7 +24,8 @@
 </p>
 
 <p align="center">
-  <a href="docs/打包说明.md"><b>构建 ANNIE 0.2.0 安装包（Windows x64）</b></a> ·
+  <a href="https://github.com/liutianyu12345/annie/releases/tag/v0.2.0"><b>下载 ANNIE 0.2.0 安装包（Windows x64 · 内置后端）</b></a> ·
+  <a href="docs/打包说明.md">自行构建</a> ·
   <a href="#快速开始">源码运行</a> ·
   <a href="CHANGELOG.md#020---2026-12-08">0.2.0 发布说明</a> ·
   <a href="CHANGELOG.md">更新日志</a>

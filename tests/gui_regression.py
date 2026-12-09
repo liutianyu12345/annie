@@ -310,6 +310,39 @@ STEPS = [
                   calls: calls.map(c => c.role).sort().join(',') === 'judge,judge,reply,reply'};
         })()
     """, lambda r: all(r.values())),
+    ("R12-review-and-delete-thread", "chat", """
+        (async () => {
+          """ + CHAT_CONTROLS + """
+          const tid = await newChat();
+          send('待审演示 ' + Date.now());
+          await waitFor(async () => (await get('/api/review?status=pending')).pending > 0, '待审核产生');
+          switchView('memory');
+          state.memTab = 'items';
+          await loadReview();
+          renderMemory();
+          await new Promise(r => setTimeout(r, 300));
+          const section = !!document.querySelector('.review-section');
+          const approve = document.querySelector('.review-section [data-action="review-approve"]');
+          const before = (await get('/api/review?status=pending')).pending;
+          if (approve) approve.click();
+          await waitFor(async () => (await get('/api/review?status=pending')).pending === before - 1, '批准生效');
+          switchView('chat');
+          state.expandedProjectId = state.projectId;
+          await loadThreads();
+          renderSidebar();
+          document.querySelector(`[data-action="thread-more"][data-id="${tid}"]`).click();
+          await new Promise(r => setTimeout(r, 200));
+          const del = document.querySelector('[data-action="delete-thread"]');
+          if (!del) return {section, approved: false, deleted: false, menu: false};
+          del.click();
+          await new Promise(r => setTimeout(r, 200));
+          const confirm = document.querySelector('[data-action="delete-thread-confirm"]');
+          if (!confirm) return {section, approved: true, deleted: false, menu: true};
+          confirm.click();
+          await waitFor(async () => (await get(`/api/threads/${tid}/messages`)).error, '删除生效');
+          return {section, approved: true, deleted: true, menu: true};
+        })()
+    """, lambda r: all(r.values())),
 ]
 
 

@@ -34,6 +34,10 @@ def chat_response(payload: dict) -> dict:
         EXTRACTION_COUNT[msg] = count
         if count == 1:
             return {"__status": 401}
+    if "待审演示" in msg:
+        return {"updates": [], "profile_claims": [
+            {"dimension": "fact", "claim_key": "review-demo",
+             "text": "待审核演示偏好", "evidence": msg, "confidence": "medium"}]}
     if "限流演示" in msg:
         return {"updates": [
             {"kind": "task", "item_key": "rate-demo", "value": {"title": "限流演示"},

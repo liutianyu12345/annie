@@ -13,3 +13,5 @@ build-pyinstaller/
 build-pyinstaller.log
 
 .smoke-install/
+
+.smoke-install*/

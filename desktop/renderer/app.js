@@ -328,7 +328,7 @@ function renderModal() {
 function showPopover(anchor, items) {
   const root = document.getElementById('popover-root');
   root.innerHTML = `<div class="popover" role="menu">${items.map((it) =>
-    `<button class="popover-item" data-action="${esc(it.action)}"${it.view ? ` data-view="${esc(it.view)}"` : ''}>${it.icon || ''}${esc(it.label)}</button>`).join('')}</div>`;
+    `<button class="popover-item" data-action="${esc(it.action)}"${it.view ? ` data-view="${esc(it.view)}"` : ''}${Object.entries(it.data || {}).map(([k, v]) => ` data-${esc(k)}="${esc(v)}"`).join('')}>${it.icon || ''}${esc(it.label)}</button>`).join('')}</div>`;
   root.classList.remove('hidden');
   const pop = root.firstElementChild;
   const r = anchor.getBoundingClientRect();
@@ -2147,8 +2147,41 @@ function renderMemory() {
       <button class="tab ${state.memTab === 'profile' ? 'active' : ''}" data-action="mem-tab" data-tab="profile" role="tab" aria-selected="${state.memTab === 'profile'}">画像</button>
     </div>`;
   const body = state.memTab === 'review' ? renderReviewTab()
-    : state.memTab === 'profile' ? renderProfileTab() : renderMemoryItems();
+    : state.memTab === 'profile' ? renderProfileTab()
+      : reviewSuggestionsHtml() + renderMemoryItems();
   root.innerHTML = head + `<div class="page-scroll"><div class="page-col">${learningHtml()}${body}</div></div>`;
+}
+
+function reviewSuggestionsHtml() {
+  if (!state.reviewItems.length) return '';
+  const cards = state.reviewItems.slice(0, 5).map((it) => {
+    const pl = it.payload || {};
+    const isProfile = pl.type === 'profile';
+    const quotes = (it.evidence || []).slice(0, 1).map((e) =>
+      `<div class="source-quote">${esc(e.quote || '')}</div>`).join('');
+    return `<div class="card review-card">
+      <div class="mem-title">${isProfile ? '<span class="badge blue">画像</span>' : kindBadge(pl.kind)}
+        <span class="badge amber">待审核建议</span>
+        <span class="small-text muted">${esc(it.pending_reason || '')}</span></div>
+      <div class="mem-summary">${esc(payloadSummary(pl))}</div>
+      ${quotes}
+      <div class="mem-actions" style="margin-top:8px;max-width:none;justify-content:flex-start">
+        <button class="btn small primary" data-action="review-approve" data-id="${esc(it.id)}">批准</button>
+        <button class="btn small" data-action="review-edit" data-id="${esc(it.id)}">编辑后批准</button>
+        <button class="btn small danger" data-action="review-reject" data-id="${esc(it.id)}">拒绝</button>
+      </div>
+    </div>`;
+  }).join('');
+  const more = state.reviewItems.length > 5
+    ? `<div class="small-text muted" style="margin-top:6px">还有 ${state.reviewItems.length - 5} 条，见「待审」标签。</div>` : '';
+  return `<div class="card review-section">
+    <div class="mem-title" style="justify-content:space-between">
+      <h3 style="margin:0;font-size:14px">待审核建议 · ${state.reviewItems.length}</h3>
+      <button class="btn small" data-action="mem-review-all">查看全部</button>
+    </div>
+    <p class="small-text muted" style="margin:6px 0 10px">低置信、敏感或全人工模式下的候选需要你确认后才会写入；批准会复用原话与来源。</p>
+    ${cards}${more}
+  </div>`;
 }
 
 function learningHtml() {
@@ -3503,6 +3536,8 @@ const actions = {
     else toast('菜单仅在桌面应用内可用', 'error');
   },
   'chat-overflow': (el) => showPopover(el, [
+    { label: '重命名当前会话', action: 'rename-thread', data: { id: state.threadId }, icon: icon('doc', 14) },
+    { label: '删除当前会话', action: 'delete-thread', data: { id: state.threadId }, icon: icon('x', 14) },
     { label: '刷新会话', action: 'refresh-thread', icon: icon('refresh', 14) },
     { label: '打开项目记忆', action: 'nav', view: 'memory', icon: icon('db', 14) },
     { label: '生成周报', action: 'nav', view: 'report', icon: icon('doc', 14) },
@@ -3617,8 +3652,8 @@ const actions = {
     } catch (err) { handleApiError(err); }
   },
   'thread-more': (el) => showPopover(el, [
-    { label: '重命名', action: 'rename-thread', id: el.dataset.id, icon: icon('doc', 14) },
-    { label: '删除会话', action: 'delete-thread', id: el.dataset.id, icon: icon('x', 14) },
+    { label: '重命名', action: 'rename-thread', data: { id: el.dataset.id }, icon: icon('doc', 14) },
+    { label: '删除会话', action: 'delete-thread', data: { id: el.dataset.id }, icon: icon('x', 14) },
   ]),
   'rename-thread': (el) => openThreadRename(Number(el.dataset.id)),
   'rename-thread-submit': () => submitThreadRename(),
@@ -3682,6 +3717,11 @@ const actions = {
     renderMemory();
     if (state.memTab === 'review') loadReview();
     if (state.memTab === 'profile') loadProfile();
+  },
+  'mem-review-all': () => {
+    state.memTab = 'review';
+    loadReview();
+    renderMemory();
   },
   'review-approve': (el) => decideReview(Number(el.dataset.id), 'approve'),
   'review-reject': (el) => decideReview(Number(el.dataset.id), 'reject'),

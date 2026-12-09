@@ -340,7 +340,11 @@ STEPS = [
           if (!confirm) return {section, approved: true, deleted: false, menu: true};
           confirm.click();
           await waitFor(async () => (await get(`/api/threads/${tid}/messages`)).error, '删除生效');
-          return {section, approved: true, deleted: true, menu: true};
+          await new Promise(r => setTimeout(r, 400));
+          const noErrorToast = !document.querySelector('.toast.error');
+          const goneFromTree = !document.querySelector(`[data-action="select-thread"][data-id="${tid}"]`);
+          return {section, approved: true, deleted: true, menu: true,
+                  noErrorToast, goneFromTree};
         })()
     """, lambda r: all(r.values())),
     ("R13-memory-settings-search-cite", "chat", """

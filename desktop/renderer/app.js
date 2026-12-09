@@ -690,6 +690,13 @@ function openThreadStream(selection) {
   stream.onerror = () => scheduleThreadPoll(selection);
 }
 
+function closeThreadStream() {
+  if (!threadSelection) return;
+  threadSelection.stream?.close();
+  clearTimeout(threadSelection.pollTimer);
+  clearTimeout(threadSelection.watchTimer);
+}
+
 function watchStreamingTurn(selection) {
   if (!selection || selection !== threadSelection) return;
   clearTimeout(selection.watchTimer);
@@ -3564,9 +3571,9 @@ async function doDeleteThread() {
     state.deleteThreadId = null;
     state.threads = state.threads.filter((t) => t.id !== tid);
     if (state.threadId === tid) {
+      closeThreadStream();
       state.threadId = null;
       state.messages = []; state.events = []; state.turns = []; state.threadStats = null;
-      closeThreadStream();
       state.threadModelPref = null;
     }
     renderSidebar();

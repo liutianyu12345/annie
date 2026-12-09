@@ -391,6 +391,32 @@ STEPS = [
                   highlight, crossProject, citeButton, focused};
         })()
     """, lambda r: all(r.values())),
+    ("R14-delete-project", "chat", """
+        (async () => {
+          """ + CHAT_CONTROLS + """
+          const created = await (await fetch(base + '/api/projects', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({name: '待删项目', root_path: 'G:/Continuum/tests'})})).json();
+          await loadProjects();
+          renderSidebar();
+          const more = document.querySelector(`[data-action="project-more"][data-id="${created.id}"]`);
+          if (!more) return {created: false};
+          more.click();
+          await new Promise(r => setTimeout(r, 200));
+          const del = document.querySelector('[data-action="delete-project"]');
+          if (!del) return {created: true, menu: false};
+          del.click();
+          await new Promise(r => setTimeout(r, 200));
+          const confirm = document.querySelector('[data-action="delete-project-confirm"]');
+          if (!confirm) return {created: true, menu: true, confirm: false};
+          confirm.click();
+          await waitFor(async () => !(await get('/api/projects')).projects.some(p => p.id === created.id), '项目删除');
+          await new Promise(r => setTimeout(r, 500));
+          return {created: true, menu: true, confirm: true,
+                  noErrorToast: !document.querySelector('.toast.error'),
+                  goneFromTree: !document.querySelector(`[data-action="select-project-tree"][data-id="${created.id}"]`)};
+        })()
+    """, lambda r: all(r.values())),
 ]
 
 

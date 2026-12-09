@@ -1575,9 +1575,12 @@ function renderSidebar() {
       sessions = `<div class="tree-sessions">${rows || '<div class="tree-empty">暂无会话</div>'}</div>`;
     }
     return `<div class="tree-project">
-      <button class="tree-project-row ${expanded ? 'expanded' : ''}" data-action="select-project-tree" data-id="${esc(p.id)}" aria-expanded="${expanded}">
-        ${icon('folder', 15)}<span class="p-name">${esc(p.name)}</span><span class="chev">${icon('chev', 12)}</span>
-      </button>${sessions}</div>`;
+      <div class="tree-project-head">
+        <button class="tree-project-row ${expanded ? 'expanded' : ''}" data-action="select-project-tree" data-id="${esc(p.id)}" aria-expanded="${expanded}">
+          ${icon('folder', 15)}<span class="p-name">${esc(p.name)}</span><span class="chev">${icon('chev', 12)}</span>
+        </button>
+        <button class="project-more" data-action="project-more" data-id="${esc(p.id)}" data-popover aria-label="项目操作" title="项目操作">⋯</button>
+      </div>${sessions}</div>`;
   }).join('');
   const searchBlock = q ? renderSearchResults() : '';
   const configured = (state.modelConfig && state.modelConfig.configured) || (state.modelStatus && state.modelStatus.configured);
@@ -3519,6 +3522,60 @@ async function retryLearning(jobId) {
   } catch (err) { handleApiError(err); }
 }
 
+function confirmDeleteProject(pid) {
+  const p = state.projects.find((x) => x.id === pid);
+  if (!p) return;
+  state.deleteProjectId = pid;
+  pushModal('删除项目', `
+    <p>确定从工作区删除项目「<strong>${esc(p.name)}</strong>」？</p>
+    <p class="small-text muted">该项目的会话会一并从工作区移除；项目记忆、个人画像证据与周报运行记录仍保留，用于来源追溯。之后添加同一目录可恢复该项目。</p>`,
+    `<button class="btn" data-action="modal-close">取消</button>
+     <button class="btn danger" data-action="delete-project-confirm">删除项目</button>`);
+}
+
+async function doDeleteProject() {
+  const pid = state.deleteProjectId;
+  if (!pid) return;
+  try {
+    await api(`/api/projects/${pid}`, { method: 'DELETE' });
+    closeAllModals();
+    state.deleteProjectId = null;
+    const wasCurrent = state.projectId === pid;
+    if (wasCurrent) {
+      closeThreadStream();
+      state.threadId = null;
+      threadSelection = { id: null };
+      state.messages = []; state.events = []; state.turns = [];
+      state.threadStats = null; state.memories = null; state.learning = null;
+      state.reviewItems = []; state.reviewPending = 0;
+      state.projectId = null;
+      state.expandedProjectId = null;
+    }
+    await loadProjects();
+    if (wasCurrent && state.projects.length) {
+      await selectProject(state.projects[0].id);
+    } else {
+      if (wasCurrent) {
+        state.threads = [];
+        state.threadId = null;
+        threadSelection = { id: null };
+        state.composerDraft = '';
+        renderSidebar();
+        if (state.view === 'chat') renderChat();
+      } else {
+        renderSidebar();
+      }
+    }
+    toast('项目已删除', 'success');
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      toast('该项目有正在进行的回复或提取，请稍后再删除', 'error');
+      return;
+    }
+    handleApiError(err);
+  }
+}
+
 // ---------- 会话操作：重命名 / 删除 / 停止生成 ----------
 
 function openThreadRename(tid) {
@@ -3926,6 +3983,11 @@ const actions = {
     { label: '重命名', action: 'rename-thread', data: { id: el.dataset.id }, icon: icon('doc', 14) },
     { label: '删除会话', action: 'delete-thread', data: { id: el.dataset.id }, icon: icon('x', 14) },
   ]),
+  'project-more': (el) => showPopover(el, [
+    { label: '删除项目', action: 'delete-project', data: { id: el.dataset.id }, icon: icon('x', 14) },
+  ]),
+  'delete-project': (el) => confirmDeleteProject(Number(el.dataset.id)),
+  'delete-project-confirm': () => doDeleteProject(),
   'rename-thread': (el) => openThreadRename(Number(el.dataset.id)),
   'rename-thread-submit': () => submitThreadRename(),
   'delete-thread': (el) => confirmDeleteThread(Number(el.dataset.id)),

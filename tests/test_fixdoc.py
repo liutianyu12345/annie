@@ -386,6 +386,32 @@ def test_search_across_projects_and_manual_memory(env):
     assert any(x["text"] == "习惯用表格看对比" for x in claims)
 
 
+# ---------- 项目删除 ----------
+
+def test_project_delete_soft_and_restore(env):
+    app, fake, root = env
+    c, p, t = setup(env)
+    conn = app.state.conn
+    ms_receive(conn, t["id"], "项目进行中的会话")
+    conn.execute("""INSERT INTO turns(thread_id, request_id, event_id, status,
+                    created_at, updated_at) VALUES(?, 'rp', NULL, 'judging', 1, 1)""",
+                 (t["id"],))
+    busy = run(c.delete(f"/api/projects/{p['id']}"))
+    assert busy.status_code == 409
+    conn.execute("UPDATE turns SET status='judged' WHERE thread_id=?", (t["id"],))
+    d = run(c.delete(f"/api/projects/{p['id']}"))
+    assert d.status_code == 204
+    assert all(x["id"] != p["id"] for x in run(c.get("/api/projects")).json()["projects"])
+    assert run(c.get(f"/api/projects/{p['id']}/memories")).status_code == 404
+    assert run(c.get(f"/api/threads/{t['id']}/messages")).status_code == 404
+    assert run(c.delete(f"/api/projects/{p['id']}")).status_code == 404
+    # 同目录重新添加恢复原项目
+    again = run(c.post("/api/projects", json={"name": "示例", "root_path": str(root)}))
+    assert again.status_code == 201
+    assert again.json()["id"] == p["id"]
+    assert run(c.get(f"/api/projects/{p['id']}/memories")).status_code == 200
+
+
 # ---------- 周报并发读取与终态 ----------
 
 def test_report_status_always_readable_during_run(env, tmp_path):

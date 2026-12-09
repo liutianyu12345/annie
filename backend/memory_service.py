@@ -106,6 +106,8 @@ def create_project(conn, name: str, root_path: str) -> dict:
         raise ServiceError("invalid_directory", f"目录不存在或不可访问：{root_path}")
     norm = normalize_root(p)
     row = conn.execute("SELECT * FROM projects WHERE root_path=?", (norm,)).fetchone()
+    if row and row["deleted_at"]:
+        return restore_project(conn, row["id"], name, norm)
     if row:
         raise ServiceError("project_exists", "该目录已添加为项目，请打开已有项目", 409,
                            project=dict(row))
@@ -117,14 +119,39 @@ def create_project(conn, name: str, root_path: str) -> dict:
 
 
 def list_projects(conn) -> list[dict]:
-    return [dict(r) for r in conn.execute("SELECT * FROM projects ORDER BY id")]
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM projects WHERE deleted_at IS NULL ORDER BY id")]
 
 
 def get_project(conn, project_id: int) -> dict:
-    row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM projects WHERE id=? AND deleted_at IS NULL",
+        (project_id,)).fetchone()
     if not row:
         raise ServiceError("not_found", "项目不存在", 404)
     return dict(row)
+
+
+def delete_project(conn, project_id: int) -> None:
+    get_project(conn, project_id)
+    busy = conn.execute(
+        """SELECT COUNT(*) c FROM turns t JOIN threads th ON th.id=t.thread_id
+           WHERE th.project_id=? AND t.status='judging'""", (project_id,)).fetchone()["c"]
+    if busy:
+        raise ServiceError("project_busy", "该项目有正在进行的回复或提取，请稍后再删除", 409)
+    now = now_ms()
+    with transaction(conn):
+        conn.execute("UPDATE projects SET deleted_at=? WHERE id=?", (now, project_id))
+        conn.execute(
+            "UPDATE threads SET deleted_at=? WHERE project_id=? AND deleted_at IS NULL",
+            (now, project_id))
+
+
+def restore_project(conn, project_id: int, name: str, root_path: str) -> dict:
+    with transaction(conn):
+        conn.execute("UPDATE projects SET name=?, root_path=?, deleted_at=NULL WHERE id=?",
+                     (name, root_path, project_id))
+    return get_project(conn, project_id)
 
 
 def create_thread(conn, project_id: int, reply_provider_id: str | None = None,

@@ -423,6 +423,7 @@ async def start_report(request: Request, project_id: int, body: ReportRequest):
 
 @router.get("/api/projects/{project_id}/reports")
 async def list_reports(request: Request, project_id: int):
+    ms.get_project(request.app.state.conn, project_id)
     return {"runs": _mgr(request).list_runs(project_id)}
 
 

@@ -738,3 +738,11 @@ html[data-theme="dark"]{color-scheme:dark}
 .ref-item.focused { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-weak, var(--chip)); }
 .ref-item.flash { animation: refFlash 1.4s ease; }
 @keyframes refFlash { 0% { background: var(--primary-weak, var(--chip)); } 100% { background: transparent; } }
+
+/* ---------- 0.2.5：项目删除入口 ---------- */
+.tree-project-head { display: flex; align-items: center; gap: 2px; }
+.tree-project-head .tree-project-row { flex: 1; min-width: 0; }
+.project-more { opacity: 0; border: 0; background: transparent; color: var(--muted);
+  cursor: pointer; padding: 2px 5px; border-radius: 6px; font-size: 14px; line-height: 1; }
+.tree-project:hover .project-more { opacity: 1; }
+.project-more:hover { background: var(--hover); color: var(--text); }

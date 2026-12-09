@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS projects (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL,
     root_path   TEXT NOT NULL UNIQUE,
-    created_at  INTEGER NOT NULL
+    created_at  INTEGER NOT NULL,
+    deleted_at  INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS threads (
@@ -287,6 +288,7 @@ def init_db(db_path: str | Path) -> None:
             "deleted_at": "INTEGER",
             "title": "TEXT",
         })
+        _ensure_columns(conn, "projects", {"deleted_at": "INTEGER"})
         _ensure_columns(conn, "turns", {
             "attempt_id": "TEXT",
             "stop_reason": "TEXT",

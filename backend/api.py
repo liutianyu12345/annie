@@ -78,6 +78,12 @@ def get_projects(request: Request):
     return {"projects": ms.list_projects(_conn(request))}
 
 
+@router.delete("/api/projects/{project_id}", status_code=204)
+def delete_project(request: Request, project_id: int):
+    ms.delete_project(_conn(request), project_id)
+    return JSONResponse(status_code=204, content=None)
+
+
 @router.post("/api/projects", status_code=201)
 def post_project(request: Request, body: ProjectCreate):
     return ms.create_project(_conn(request), body.name, body.root_path)
@@ -472,14 +478,15 @@ def search(request: Request, q: str = "", limit: int = 20):
     like = f"%{q}%"
     limit = max(1, min(limit, 50))
     projects = [dict(r) for r in conn.execute(
-        "SELECT id, name FROM projects WHERE name LIKE ? ORDER BY name LIMIT ?",
+        "SELECT id, name FROM projects WHERE deleted_at IS NULL AND name LIKE ? "
+        "ORDER BY name LIMIT ?",
         (like, limit))]
     rows = conn.execute(
         """SELECT t.id, t.project_id, t.title, p.name AS project_name,
                   (SELECT content FROM messages m WHERE m.thread_id=t.id
                    ORDER BY m.id ASC LIMIT 1) AS preview
            FROM threads t JOIN projects p ON p.id=t.project_id
-           WHERE t.deleted_at IS NULL AND (t.title LIKE ?
+           WHERE p.deleted_at IS NULL AND t.deleted_at IS NULL AND (t.title LIKE ?
                  OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id=t.id
                             AND m.content LIKE ?))
            ORDER BY t.id DESC LIMIT ?""", (like, like, limit)).fetchall()

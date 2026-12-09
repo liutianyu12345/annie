@@ -15,3 +15,10 @@ build-pyinstaller.log
 .smoke-install/
 
 .smoke-install*/
+
+tests/.demo-data/
+tests/.probe*-data/
+probe*-result.json
+probe*-shot.png
+demo-frames/
+demo-*.png

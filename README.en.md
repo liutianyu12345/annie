@@ -7,7 +7,7 @@
 <p align="center"><i>Resume your project across sessions — every update keeps its source.</i></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/source-0.2.0-brightgreen" alt="source 0.2.0">
+  <img src="https://img.shields.io/badge/source-0.2.1-brightgreen" alt="source 0.2.1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-orange" alt="license MIT"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="python 3.11+">
   <img src="https://img.shields.io/badge/electron-33-9cf" alt="electron 33">

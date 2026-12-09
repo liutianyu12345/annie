@@ -46,6 +46,7 @@ class Harness:
         self.fake = FakeModelClient()
         self.app = create_app(data_dir=tmp / "data", model_client=self.fake)
         self.app.state.store.data["extraction_mode"] = "sync_fallback"
+        self.app.state.store.data["streaming"] = "off"
         self.conn = self.app.state.conn
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app), base_url="http://eval")
@@ -148,6 +149,8 @@ async def e03(h, rec):
         task_out("login", "登录", "doing", "先做登录")]})
     h.conn.close()
     app2 = create_app(data_dir=h.tmp / "data", model_client=h.fake)
+    app2.state.store.data["extraction_mode"] = "sync_fallback"
+    app2.state.store.data["streaming"] = "off"
     c2 = httpx.AsyncClient(transport=httpx.ASGITransport(app=app2), base_url="http://eval2")
     mem = (await c2.get(f"/api/projects/{p['id']}/memories")).json()
     ck(rec, "重启后读到最新任务", find(mem, "task", "login")["value"]["status"] == "doing")

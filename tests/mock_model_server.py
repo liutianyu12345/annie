@@ -14,16 +14,26 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8799
 KEY = "sk-stub-key"
 RATE_COUNT: dict[str, int] = {}
+EXTRACTION_COUNT: dict[str, int] = {}
 
 
 def chat_response(payload: dict) -> dict:
     """judge 路径的结构化输出。"""
     msg = payload.get("user_message", "")
+    if msg == "你好":
+        time.sleep(1.3)
+        return {"updates": [], "clarifications": [], "profile_claims": []}
+    if "提取重试演示" in msg:
+        count = EXTRACTION_COUNT.get(msg, 0) + 1
+        EXTRACTION_COUNT[msg] = count
+        if count == 1:
+            return {"__status": 401}
     if "限流演示" in msg:
         return {"updates": [
             {"kind": "task", "item_key": "rate-demo", "value": {"title": "限流演示"},
@@ -120,8 +130,12 @@ class Handler(BaseHTTPRequestHandler):
         content = out.pop("__text", None)
         if content is None:
             content = json.dumps(out, ensure_ascii=False)
+        if req.get("stream"):
+            self._stream(status, content, req)
+            return
         body = json.dumps({
             "id": "chatcmpl-stub", "object": "chat.completion",
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
             "choices": [{"index": 0, "finish_reason": "stop",
                          "message": {"role": "assistant", "content": content}}],
         }).encode()
@@ -130,6 +144,40 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _stream(self, status, content, req):
+        import time as _time
+        user_msg = ""
+        try:
+            payload = json.loads(req["messages"][1]["content"])
+            user_msg = payload.get("user_message", "")
+        except Exception:
+            pass
+        self.send_response(status)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if "停止演示" in user_msg:
+            parts = [("生成中的内容…", 0.5) for _ in range(12)]
+        else:
+            text = content or "收到。"
+            size = max(1, (len(text) + 2) // 3)
+            parts = [(text[i:i + size], 0.12) for i in range(0, len(text), size)]
+        for part, delay in parts:
+            chunk = {"id": "chatcmpl-stub", "object": "chat.completion.chunk",
+                     "choices": [{"index": 0, "delta": {"content": part},
+                                  "finish_reason": None}]}
+            self.wfile.write(
+                f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+            self.wfile.flush()
+            _time.sleep(delay)
+        final = {"id": "chatcmpl-stub", "object": "chat.completion.chunk",
+                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 20, "completion_tokens": 30,
+                           "total_tokens": 50}}
+        self.wfile.write(f"data: {json.dumps(final)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
 
 
 if __name__ == "__main__":

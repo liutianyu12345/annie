@@ -113,11 +113,14 @@ class ModelClient:
                 "cached_tokens": cached}
 
     async def _call(self, messages: list[dict], *, max_tokens: int = 2000,
-                    json_mode: bool = False):
+                    json_mode: bool = False, stream: bool = False):
         kwargs = dict(model=self.config.model, messages=messages,
                       temperature=0, max_tokens=max_tokens)
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if stream:
+            kwargs["stream"] = True
+            kwargs["stream_options"] = {"include_usage": True}
         return await self._client.chat.completions.create(**kwargs)
 
     async def complete_json(self, system: str, user: str, *,
@@ -176,6 +179,53 @@ class ModelClient:
                 continue
             raise last
         raise last  # pragma: no cover
+
+    async def complete_text_stream(self, system: str, user: str, *,
+                                   task_id: str | None = None, max_tokens: int = 2000,
+                                   meta: dict | None = None, on_delta=None) -> str:
+        """流式回复：逐段回调 on_delta；服务商拒绝流式时退回整段生成。"""
+        if not self.config.ready or self._client is None:
+            raise ServiceError("config_missing", "模型配置还未就绪，请在设置中配置服务商。", 503)
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": user}]
+        start = time.monotonic()
+        parts: list[str] = []
+        usage = None
+        try:
+            stream = await self._call(messages, max_tokens=max_tokens, json_mode=False,
+                                      stream=True)
+            async for chunk in stream:
+                if getattr(chunk, "usage", None):
+                    usage = self._usage(chunk)
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0].delta, "content", None)
+                if delta:
+                    parts.append(delta)
+                    if on_delta is not None:
+                        res = on_delta(delta)
+                        if hasattr(res, "__await__"):
+                            await res
+            text = "".join(parts)
+            self._record(meta, usage, time.monotonic() - start)
+            return text
+        except ServiceError:
+            raise
+        except Exception as exc:
+            err = _map_openai_error(exc)
+            status = getattr(exc, "status_code", None)
+            if not parts and status in (400, 404, 405, 422):
+                # 服务商明确拒绝流式 → 同轮退回整段生成
+                logger.info("stream rejected, fallback to full text: %s", err.code)
+                return await self.complete_text(system, user, task_id=task_id,
+                                               max_tokens=max_tokens, meta=meta)
+            self._record(meta, usage, time.monotonic() - start, error_code=err.code)
+            if parts:
+                raise ServiceError("stream_interrupted",
+                                   "回复中断，已保留已生成的片段，可重试原请求。",
+                                   502, retryable=True)
+            raise err
 
     async def check(self) -> dict:
         """连接检查：一条简短的真实生成请求。返回脱敏状态。"""

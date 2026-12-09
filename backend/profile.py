@@ -69,7 +69,20 @@ def apply_claim(conn, claim: dict, *, source_kind: str, source_ref, thread_id: i
         scope_ref = ""
     key = claim.get("claim_key") or ms.make_key(text)
     aliases = claim.get("aliases") or []
+    quote = claim.get("evidence") or text
     with ms.transaction(conn):
+        if source_kind == "judge" and message_id:
+            # 旧版 judge 会用画像正文代替原话。同轮重试复用这两种证据。
+            prior = conn.execute(
+                """SELECT p.id FROM profile_claims p JOIN profile_evidence e ON e.claim_id=p.id
+                   WHERE p.scope=? AND p.scope_ref=? AND p.dimension=? AND p.claim_key=?
+                     AND e.message_id=? AND e.quote IN (?, ?) ORDER BY e.id LIMIT 1""",
+                (scope, scope_ref, dim, key, message_id, quote, text),
+            ).fetchone()
+            if prior:
+                version = conn.execute("SELECT MAX(version) v FROM profile_versions WHERE claim_id=?",
+                                       (prior["id"],)).fetchone()["v"]
+                return {"action": "reused", "claim_id": prior["id"], "version": version}
         row = conn.execute(
             """SELECT * FROM profile_claims WHERE scope=? AND scope_ref=? AND dimension=?
                AND claim_key=? AND status='active'""",
@@ -111,10 +124,11 @@ def apply_claim(conn, claim: dict, *, source_kind: str, source_ref, thread_id: i
         if message_id:
             conn.execute(
                 "INSERT INTO profile_evidence(claim_id, message_id, quote, qualified) VALUES(?,?,?,1)",
-                (claim_id, message_id, claim.get("evidence") or text))
-        conn.execute(
-            "INSERT OR IGNORE INTO profile_reinforcements(claim_id, thread_id) VALUES(?,?)",
-            (claim_id, thread_id))
+                (claim_id, message_id, quote))
+        if thread_id:
+            conn.execute(
+                "INSERT OR IGNORE INTO profile_reinforcements(claim_id, thread_id) VALUES(?,?)",
+                (claim_id, thread_id))
         freq = conn.execute(
             "SELECT COUNT(*) c FROM profile_reinforcements WHERE claim_id=?",
             (claim_id,)).fetchone()["c"]

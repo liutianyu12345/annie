@@ -666,3 +666,46 @@ body.narrow:not(.sidebar-open) .sidebar-scrim { display: none; }
 .usage-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .usage-table th, .usage-table td { padding: 6px 8px; border-bottom: 1px solid var(--divider); text-align: left; white-space: nowrap; }
 .usage-table th { color: var(--muted); font-weight: 600; }
+/* ---------- 修复文档新增：回执 / 流式 / 会话菜单 / 学习 / 设置 / 搜索 ---------- */
+.thread-more{opacity:0;border:0;background:transparent;color:var(--muted);cursor:pointer;
+  font-size:14px;line-height:1;padding:2px 4px;border-radius:6px}
+.tree-session:hover .thread-more,.tree-session.active .thread-more{opacity:1}
+.thread-more:hover{background:var(--hover)}
+.receipts{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 2px}
+.receipt-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);
+  background:var(--chip);color:var(--text);border-radius:999px;padding:4px 10px;
+  font-size:12px;cursor:pointer;max-width:100%;text-align:left}
+.receipt-chip:hover{border-color:var(--ok)}
+.receipt-chip .receipt-dot{width:6px;height:6px;border-radius:50%;background:var(--ok);flex:0 0 auto}
+.receipt-chip.review .receipt-dot{background:var(--warn)}
+.receipt-chip.noop .receipt-dot{background:var(--muted)}
+.receipt-scope{color:var(--muted)}
+.receipt-detail .kv{display:flex;gap:10px;padding:6px 0;border-bottom:1px dashed var(--line)}
+.receipt-detail .k{color:var(--muted);min-width:64px}
+.receipt-quote{margin:10px 0;padding:8px 10px;border-left:3px solid var(--ok);
+  background:var(--chip);border-radius:6px;white-space:pre-wrap}
+.msg.streaming .md-body{min-height:24px}
+.typing-dots{color:var(--muted)}
+.send-btn.stop{background:var(--danger,#c0392b)}
+.learning-card{margin-bottom:12px}
+.learning-stats{display:flex;gap:16px;flex-wrap:wrap;margin:8px 0;font-size:13px}
+.learning-stats strong{font-size:15px}
+.progress{height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin:6px 0 10px}
+.progress-bar{height:100%;background:var(--ok);transition:width .3s ease}
+.settings-layout{display:flex;gap:16px;padding:0 24px 24px;align-items:flex-start}
+.settings-nav{display:flex;flex-direction:column;gap:4px;min-width:150px}
+.settings-nav-item{border:0;background:transparent;color:var(--muted);text-align:left;
+  padding:8px 10px;border-radius:8px;cursor:pointer;font-size:13px}
+.settings-nav-item:hover{background:var(--hover)}
+.settings-nav-item.active{background:var(--chip);color:var(--text);font-weight:600}
+.settings-body{flex:1;min-width:0}
+.settings-row{display:flex;align-items:center;gap:8px;padding:8px 0;flex-wrap:wrap}
+.settings-row>span:first-child{min-width:130px;color:var(--muted);font-size:13px}
+.search-results{display:flex;flex-direction:column;gap:2px;margin:4px 0 8px}
+.search-item{display:flex;align-items:center;gap:8px;border:0;background:transparent;
+  color:var(--text);padding:6px 8px;border-radius:8px;cursor:pointer;text-align:left;font-size:13px}
+.search-item:hover{background:var(--hover)}
+body.font-large .md-body,body.font-large .msg,body.font-large .composer-input{font-size:15.5px}
+body.font-small .md-body,body.font-small .msg,body.font-small .composer-input{font-size:13px}
+html[data-theme="light"]{color-scheme:light}
+html[data-theme="dark"]{color-scheme:dark}

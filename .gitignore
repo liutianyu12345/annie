@@ -11,3 +11,5 @@ release/
 dist-backend/
 build-pyinstaller/
 build-pyinstaller.log
+
+.smoke-install/

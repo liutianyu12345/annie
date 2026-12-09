@@ -57,6 +57,34 @@ function syncNativeTheme() {
 
 nativeTheme.on('updated', syncNativeTheme);
 
+// ---------- 外观与聊天操作偏好（userData/preferences.json） ----------
+
+function preferencesFile() {
+  return path.join(app.getPath('userData'), 'preferences.json');
+}
+
+function readPreferences() {
+  try { return JSON.parse(fs.readFileSync(preferencesFile(), 'utf8')) || {}; }
+  catch (_) { return {}; }
+}
+
+function writePreferences(patch) {
+  const next = { ...readPreferences(), ...(patch || {}) };
+  try {
+    fs.mkdirSync(path.dirname(preferencesFile()), { recursive: true });
+    fs.writeFileSync(preferencesFile(), JSON.stringify(next, null, 2), 'utf8');
+  } catch (_) { /* 偏好写失败不影响主流程 */ }
+  return next;
+}
+
+function applyPreferences(prefs) {
+  const theme = ['light', 'dark', 'system'].includes(prefs && prefs.theme)
+    ? prefs.theme : 'system';
+  nativeTheme.themeSource = theme;
+}
+
+applyPreferences(readPreferences());
+
 // ---------- 配置与 .env ----------
 
 function loadConfig() {
@@ -492,7 +520,15 @@ function registerIpc() {
     Menu.buildFromTemplate(template).popup({ window: mainWindow });
   });
   // 配置页：只回脱敏值，绝不回明文密钥
-  ipcMain.handle('continuum:get-model-config', () => {
+  ipcMain.handle('continuum:get-preferences', () => readPreferences());
+
+ipcMain.handle('continuum:set-preferences', (_event, patch) => {
+  const prefs = writePreferences(patch);
+  applyPreferences(prefs);
+  return prefs;
+});
+
+ipcMain.handle('continuum:get-model-config', () => {
     const env = currentModelEnv();
     return {
       base_url: env.base_url,

@@ -20,6 +20,9 @@ contextBridge.exposeInMainWorld('continuum', {
   getModelConfig: () => ipcRenderer.invoke('continuum:get-model-config'),
   /** 配置页保存：合并写 .env 并重启后端，返回 {ok, error?, masked}。 */
   saveModelConfig: (cfg) => ipcRenderer.invoke('continuum:save-model-config', cfg),
+  /** 外观与聊天操作偏好（userData/preferences.json）。 */
+  getPreferences: () => ipcRenderer.invoke('continuum:get-preferences'),
+  setPreferences: (patch) => ipcRenderer.invoke('continuum:set-preferences', patch),
   /** 订阅后端进程事件（如意外退出）。返回取消订阅函数。 */
   onBackendEvent: (callback) => {
     const listener = (_event, payload) => callback(payload);

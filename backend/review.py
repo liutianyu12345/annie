@@ -22,11 +22,20 @@ def is_suppressed(conn, payload: dict) -> bool:
 
 
 def enqueue(conn, turn_id, project_id, payload: dict, evidence: list, reason: str) -> int:
+    payload_json, evidence_json = ms.jdumps(payload), ms.jdumps(evidence)
+    if turn_id is not None:
+        existing = conn.execute(
+            """SELECT id FROM memory_review WHERE turn_id=? AND project_id IS ?
+                 AND payload_json=? AND evidence_json=? ORDER BY id LIMIT 1""",
+            (turn_id, project_id, payload_json, evidence_json),
+        ).fetchone()
+        if existing:
+            return existing["id"]
     cur = conn.execute(
         """INSERT INTO memory_review(turn_id, project_id, payload_json, evidence_json,
                pending_reason, suppression_key, status, created_at)
            VALUES(?,?,?,?,?,?, 'pending', ?)""",
-        (turn_id, project_id, ms.jdumps(payload), ms.jdumps(evidence), reason,
+        (turn_id, project_id, payload_json, evidence_json, reason,
          suppression_key(payload), ms.now_ms()))
     return cur.lastrowid
 
@@ -62,9 +71,14 @@ def decide(conn, review_id: int, action: str, edits: dict | None = None) -> dict
     thread_id = turn["thread_id"] if turn else None
     evidence = ms.jloads(row["evidence_json"]) or []
     message_id = evidence[0].get("message_id") if evidence and isinstance(evidence[0], dict) else None
+    if thread_id is None and message_id:
+        try:
+            thread_id = ms.get_message(conn, message_id)["thread_id"]
+        except ServiceError:
+            thread_id = None
     if payload.get("type") == "profile":
         res = profile.apply_claim(conn, payload, source_kind="review", source_ref=review_id,
-                                  thread_id=thread_id or 0, message_id=message_id,
+                                  thread_id=thread_id, message_id=message_id,
                                   project_id=row["project_id"])
         ref = f"profile:{res['claim_id']}"
     else:
@@ -82,4 +96,4 @@ def decide(conn, review_id: int, action: str, edits: dict | None = None) -> dict
         "UPDATE memory_review SET status=?, result_ref=?, reviewed_at=? WHERE id=?",
         ("edited" if action == "edit" else "approved", ref, ms.now_ms(), review_id))
     return {"status": "approved" if action == "approve" else "edited", "result_ref": ref,
-            "commit": res}
+            "commit": res, "thread_id": thread_id}

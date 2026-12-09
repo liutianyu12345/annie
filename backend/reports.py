@@ -182,13 +182,14 @@ class ReportManager:
     def _fail(self, run_id: int, code: str, message: str):
         run = self.get_run(run_id)
         steps = run["steps"]
-        marked = False
+        marked = any(s["status"] == "failed" for s in steps)
         for s in steps:
             if s["status"] == "running":
                 s["status"] = "failed"
                 s["detail"] = message
                 s["at"] = ms.now_ms()
                 marked = True
+                break
         if not marked:
             for s in steps:
                 if s["status"] == "pending":
@@ -366,16 +367,26 @@ def build_report_graph(m: ReportManager):
             end_date=state["end_date"], draft=state["draft"],
             pool=state["pool"], gaps=state["gaps"])
         try:
-            path = tools.export_report(m.exports_dir, state["project_id"],
-                                       state["run_id"], md)
+            path = await asyncio.to_thread(tools.export_report, m.exports_dir,
+                                           state["project_id"], state["run_id"], md)
         except ServiceError as e:
             m.set_step(state["run_id"], "export", "failed", e.message)
             raise
-        conn.execute(
+        # 原子提交：导出步骤、succeeded、result_path 与引用一次写入
+        now = ms.now_ms()
+        run = m.get_run(state["run_id"])
+        steps = run["steps"]
+        for s in steps:
+            if s["name"] == "export":
+                s.update({"status": "succeeded", "detail": path, "at": now})
+        m.conn.execute(
             """UPDATE report_runs SET status='succeeded', result_path=?,
-                   source_refs_json=?, error_code=NULL, updated_at=? WHERE id=?""",
-            (path, ms.jdumps(state["pool"]), ms.now_ms(), state["run_id"]))
-        m.set_step(state["run_id"], "export", "succeeded", path)
+                   source_refs_json=?, error_code=NULL, steps_json=?, updated_at=?
+               WHERE id=?""",
+            (path, ms.jdumps(state["pool"]), ms.jdumps(steps), now, state["run_id"]))
+        m.publish(state["run_id"], {"type": "step", "run_id": state["run_id"],
+                                    "step": "export", "status": "succeeded",
+                                    "detail": path})
         m.publish(state["run_id"], {"type": "done", "run": m.get_run(state["run_id"])})
         return {}
 
@@ -411,22 +422,25 @@ async def start_report(request: Request, project_id: int, body: ReportRequest):
 
 
 @router.get("/api/projects/{project_id}/reports")
-def list_reports(request: Request, project_id: int):
+async def list_reports(request: Request, project_id: int):
     return {"runs": _mgr(request).list_runs(project_id)}
 
 
 @router.get("/api/runs/{run_id}")
-def get_run(request: Request, run_id: int):
+async def get_run(request: Request, run_id: int):
     return _mgr(request).get_run(run_id)
 
 
 @router.get("/api/runs/{run_id}/file")
-def get_run_file(request: Request, run_id: int):
+async def get_run_file(request: Request, run_id: int):
     run = _mgr(request).get_run(run_id)
-    if not run["result_path"] or not Path(run["result_path"]).is_file():
-        raise ServiceError("not_found", "报告文件不存在", 404)
-    return {"path": run["result_path"],
-            "markdown": Path(run["result_path"]).read_text(encoding="utf-8")}
+
+    def _read():
+        if not run["result_path"] or not Path(run["result_path"]).is_file():
+            raise ServiceError("not_found", "报告文件不存在", 404)
+        return Path(run["result_path"]).read_text(encoding="utf-8")
+
+    return {"path": run["result_path"], "markdown": await asyncio.to_thread(_read)}
 
 
 @router.get("/api/runs/{run_id}/events")

@@ -30,6 +30,7 @@ def env(tmp_path):
     fake = FakeModelClient()
     app = create_app(data_dir=tmp_path / "data", model_client=fake)
     app.state.store.data["extraction_mode"] = "sync_fallback"
+    app.state.store.data["streaming"] = "off"
     return app, fake, root
 
 

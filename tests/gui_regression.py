@@ -39,9 +39,54 @@ for (const t of ts) {
 }
 """
 
+WAIT_FOR = """
+async function waitFor(check, label) {
+  const deadline = Date.now() + 12000;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw new Error('等待超时：' + label);
+}
+"""
+
+CHAT_CONTROLS = """
+const base = window.continuum.backendUrl;
+""" + WAIT_FOR + """
+async function newChat() {
+  const previous = state.threadId;
+  document.querySelector('[data-action="new-thread"]').click();
+  return waitFor(() => state.threadId && state.threadId !== previous && state.threadId, '新会话');
+}
+function send(content) {
+  const ta = document.getElementById('composer-input');
+  ta.value = content;
+  ta.dispatchEvent(new Event('input', {bubbles: true}));
+  document.querySelector('[data-action="send-message"]').click();
+}
+async function get(path) {
+  return (await (await fetch(base + path)).json());
+}
+function watchFalseFailure() {
+  let failed = false;
+  const watch = new MutationObserver(() => {
+    failed ||= !!document.querySelector('.toast.error, .panel-row.failed, [data-action="retry-chat"]');
+  });
+  watch.observe(document.getElementById('view-chat'), {childList: true, subtree: true});
+  watch.observe(document.getElementById('toast-root'), {childList: true});
+  return () => { watch.disconnect(); return failed; };
+}
+"""
+
 STEPS = [
     ("R1-chat-initial", "chat", """
-        (() => {
+        (async () => {
+          """ + FIND_SESSION + """
+          if (state.threadId !== target.t.id) {
+            await selectThread(target.t.id);
+            await new Promise(r => setTimeout(r, 1200));
+          }
           const opts = [...document.querySelectorAll('[data-action="clarify-option"]')].map(b => b.dataset.label);
           return {options: opts,
                   question: document.body.innerText.includes('接下来做 CSV 导出，还是 PDF 导出？')};
@@ -110,7 +155,10 @@ STEPS = [
     """, lambda r: r["showsModel"] and r["checkFinished"] and r["okShown"]),
     ("R8-retry-same-request", "chat", """
         (async () => {
-          """ + FIND_SESSION + """
+          """ + FIND_SESSION + WAIT_FOR + """
+          await fetch(base + '/api/settings', {method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({streaming: 'off'})});
           const ta = document.getElementById('composer-input');
           const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
           const content = '限流演示：建一个任务 ' + Date.now();
@@ -118,24 +166,150 @@ STEPS = [
           ta.dispatchEvent(new Event('input', {bubbles: true}));
           await new Promise(r => setTimeout(r, 200));
           document.querySelector('[data-action="send-message"]').click();
-          await new Promise(r => setTimeout(r, 6000));
-          const failed = !!document.querySelector('[data-action="retry-chat"]') ||
-                         document.body.innerText.includes('rate_limited');
-          let retryBtn = document.querySelector('[data-action="retry-chat"]') ||
-                         document.querySelector('[data-action="retry-pending-send"]');
-          if (!retryBtn) return {failed, retried: false};
-          const rid = retryBtn.dataset.requestId || retryBtn.dataset.eventId;
+          const path = base + `/api/threads/${target.t.id}/messages`;
+          await waitFor(() => {
+            const user = state.messages.find(m => m.content === content);
+            const event = state.events.find(e => e.source_message_id === user?.id);
+            return document.querySelector(`[data-action="retry-chat"][data-event-id="${event?.id}"]`);
+          }, '回复失败的重试入口');
+          const first = await (await fetch(path)).json();
+          const user = first.messages.find(m => m.content === content);
+          const event = first.events.find(e => e.source_message_id === user?.id);
+          const retryBtn = document.querySelector(`[data-action="retry-chat"][data-event-id="${event?.id}"]`);
+          const failed = event?.result?.last_error?.stage === 'reply';
+          if (!retryBtn) {
+            await fetch(base + '/api/settings', {method: 'PUT',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({streaming: 'on'})});
+            return {failed, retried: false};
+          }
+          const anchored = retryBtn.closest('.panel-row').previousElementSibling?.id === `msg-${user.id}`;
           retryBtn.click();
-          await new Promise(r => setTimeout(r, 4000));
-          const evs = (await (await fetch(base + `/api/threads/${target.t.id}/messages`)).json()).events;
-          const demo = evs.filter(e => (e.result && e.result.reply_text || '').includes('限流演示'));
+          await waitFor(() => state.events.some(e => e.id === event.id && e.status === 'applied'), '原请求重试完成');
+          const after = await (await fetch(path)).json();
+          const demo = after.events.filter(e => e.source_message_id === user.id);
           const mem = await (await fetch(base + `/api/projects/${target.proj.id}/memories`)).json();
           const item = mem.items.find(i => i.item_key === 'rate-demo');
           const vers = item ? (await (await fetch(base + `/api/memories/${item.id}/versions`)).json()).versions : [];
-          return {failed, retried: true, appliedOnce: vers.length === 1,
-                  sameRequest: demo.length >= 1};
+          await fetch(base + '/api/settings', {method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({streaming: 'on'})});
+          return {failed, retried: true, anchored, appliedOnce: vers.length === 1,
+                  sameRequest: demo.length === 1 && demo[0].id === event.id &&
+                               demo[0].request_id === event.request_id && demo[0].status === 'applied'};
         })()
-    """, lambda r: r["failed"] and r["retried"] and r["appliedOnce"]),
+    """, lambda r: all(r.values())),
+    ("R9-empty-extraction", "chat", """
+        (async () => {
+          """ + CHAT_CONTROLS + """
+          const tid = await newChat();
+          const path = `/api/threads/${tid}/messages`;
+          const observedFailure = watchFalseFailure();
+          const originalFetch = window.fetch;
+          let posted = false;
+          let refreshFailed = false;
+          window.fetch = async (url, init) => {
+            if (url === base + path && init?.method === 'GET' && posted && !refreshFailed) {
+              refreshFailed = true;
+              throw new TypeError('模拟发送成功后的刷新故障');
+            }
+            const response = await originalFetch(url, init);
+            if (url === base + path && init?.method === 'POST') posted = response.ok;
+            return response;
+          };
+          send('你好');
+          const reply = await waitFor(() => document.querySelector('.msg.assistant:not(.streaming)'), '助手回复');
+          const processing = document.querySelector('.panel-summary')?.textContent.includes('正在提取记忆');
+          const hasUsage = reply.querySelector('.msg-usage')?.textContent.includes('tok');
+          const hasSource = !!reply.querySelector('[data-action="msg-source"]');
+          await waitFor(() => state.events.some(e => e.status === 'noop'), '提取收尾');
+          window.fetch = originalFetch;
+          document.querySelector('[data-action="chat-tab"][data-tab="trace"]').click();
+          const trace = document.querySelector('.t-sum').textContent;
+          const data = await get(path);
+          return {processing, hasUsage, hasSource, refreshFailed, noFailure: !observedFailure(),
+                  noopTrace: trace.includes('本次没有项目记忆变更'),
+                  persisted: data.events[0].status === 'noop' && data.turns[0].status === 'judged'};
+        })()
+    """, lambda r: all(r.values()) and len(r) == 7),
+    ("R10-retry-extraction", "chat", """
+        (async () => {
+          """ + CHAT_CONTROLS + """
+          const previous = state.threadId;
+          const tid = await newChat();
+          const path = `/api/threads/${tid}/messages`;
+          send('提取重试演示 ' + Date.now());
+          await waitFor(() => document.querySelector('[data-action="retry-extraction"]'), '提取失败');
+          const before = await get(path);
+          const replyId = before.turns[0].reply_message_id;
+          await selectThread(previous);
+          await selectThread(tid);
+          const retry = await waitFor(() => document.querySelector('[data-action="retry-extraction"]'), '重开后的提取失败');
+          const anchored = retry.closest('.panel-row').previousElementSibling?.id === `msg-${replyId}`;
+          const onlyExtraction = !document.querySelector('[data-action="retry-chat"]');
+          retry.click();
+          await waitFor(() => state.events[0]?.status === 'noop', '提取重试成功');
+          const after = await get(path);
+          const calls = (await get(`/api/usage/calls?thread_id=${tid}`)).calls;
+          return {anchored, onlyExtraction,
+                  sameMessages: JSON.stringify(before.messages) === JSON.stringify(after.messages),
+                  errorCleared: !after.events[0].result.last_error,
+                  calls: calls.map(c => c.role).sort().join(',') === 'judge,judge,reply'};
+        })()
+    """, lambda r: all(r.values())),
+    ("R11-lost-response-and-switch", "chat", """
+        (async () => {
+          """ + CHAT_CONTROLS + """
+          const previous = state.threadId;
+          const tid = await newChat();
+          const selection = threadSelection;
+          const path = `/api/threads/${tid}/messages`;
+          const observedFailure = watchFalseFailure();
+          const originalFetch = window.fetch;
+          let dropped = false;
+          window.fetch = async (url, init) => {
+            const response = await originalFetch(url, init);
+            if (url === base + path && init?.method === 'POST' && !dropped) {
+              dropped = true;
+              await response.arrayBuffer();
+              throw new TypeError('模拟响应丢失');
+            }
+            return response;
+          };
+          selection.stream.close();
+          selection.stream.onerror();
+          send('你好');
+          await waitFor(() => document.querySelector('.msg.assistant'), '按原请求查到回复');
+          const noResend = !document.querySelector('[data-action="retry-pending-send"]');
+          await waitFor(() => state.events[0]?.status === 'noop', '断线轮询恢复');
+
+          let resume;
+          let received = false;
+          const hold = new Promise(resolve => { resume = resolve; });
+          window.fetch = async (url, init) => {
+            const response = await originalFetch(url, init);
+            if (url === base + path && init?.method === 'GET' && threadSelection === selection) {
+              received = true;
+              await hold;
+            }
+            return response;
+          };
+          const oldRefresh = refreshThread(selection);
+          await waitFor(() => received, '旧快照已发出');
+          await selectThread(previous);
+          await selectThread(tid);
+          await waitFor(() => threadSelection.stream.readyState === EventSource.OPEN, '重新订阅');
+          send('第二次问候');
+          await waitFor(() => state.events.length === 2 && state.events.every(e => e.status === 'noop'), '当前快照');
+          resume();
+          await oldRefresh;
+          window.fetch = originalFetch;
+          const calls = (await get(`/api/usage/calls?thread_id=${tid}`)).calls;
+          return {dropped, noResend, noFailure: !observedFailure(),
+                  latest: state.threadId === tid && document.querySelectorAll('.msg.assistant').length === 2,
+                  calls: calls.map(c => c.role).sort().join(',') === 'judge,judge,reply,reply'};
+        })()
+    """, lambda r: all(r.values())),
 ]
 
 

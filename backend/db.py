@@ -193,6 +193,28 @@ CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns (thread_id);
 CREATE INDEX IF NOT EXISTS idx_review_status ON memory_review (status);
 CREATE INDEX IF NOT EXISTS idx_calls_thread ON model_calls (thread_id);
 CREATE INDEX IF NOT EXISTS idx_calls_created ON model_calls (created_at);
+
+CREATE TABLE IF NOT EXISTS memory_analysis_jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope       TEXT NOT NULL CHECK (scope IN ('project', 'all')),
+    scope_ref   INTEGER,
+    status      TEXT NOT NULL CHECK (status IN ('queued', 'running', 'done', 'failed')),
+    total       INTEGER NOT NULL DEFAULT 0,
+    processed   INTEGER NOT NULL DEFAULT 0,
+    failed      INTEGER NOT NULL DEFAULT 0,
+    error_code  TEXT,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_analysis_marks (
+    message_id  INTEGER NOT NULL REFERENCES messages(id),
+    scope       TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('done', 'failed')),
+    result_json TEXT,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (message_id, scope)
+);
 """
 
 FTS_SCHEMA = """
@@ -209,6 +231,13 @@ def fts5_available(conn) -> bool:
         return True
     except sqlite3.OperationalError:
         return False
+
+
+def _ensure_columns(conn, table: str, columns: dict[str, str]) -> None:
+    existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for name, definition in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
@@ -251,6 +280,34 @@ def init_db(db_path: str | Path) -> None:
         conn.executescript(SCHEMA_V2)
         if fts5_available(conn):
             conn.executescript(FTS_SCHEMA)
+        # 会话级回复模型 / 软删除 / 流式轮次字段（幂等迁移）
+        _ensure_columns(conn, "threads", {
+            "reply_provider_id": "TEXT",
+            "reply_model_id": "TEXT",
+            "deleted_at": "INTEGER",
+            "title": "TEXT",
+        })
+        _ensure_columns(conn, "turns", {
+            "attempt_id": "TEXT",
+            "stop_reason": "TEXT",
+            "receipts_json": "TEXT",
+        })
+        # 分析标记按 (message_id, scope) 复合主键；旧表单主键需要重建
+        pk_cols = [r[1] for r in conn.execute("PRAGMA table_info(memory_analysis_marks)")
+                   if r[5]]
+        if len(pk_cols) == 1:
+            conn.execute("ALTER TABLE memory_analysis_marks RENAME TO _marks_old")
+            conn.execute("""CREATE TABLE memory_analysis_marks (
+                message_id INTEGER NOT NULL REFERENCES messages(id),
+                scope TEXT NOT NULL, status TEXT NOT NULL
+                    CHECK (status IN ('done','failed')),
+                result_json TEXT, updated_at INTEGER NOT NULL,
+                PRIMARY KEY (message_id, scope))""")
+            conn.execute("""INSERT INTO memory_analysis_marks
+                (message_id, scope, status, result_json, updated_at)
+                SELECT message_id, scope, status, result_json, updated_at
+                FROM _marks_old""")
+            conn.execute("DROP TABLE _marks_old")
         conn.execute(
             "INSERT INTO app_meta(key, value) VALUES('storage_version', '2') "
             "ON CONFLICT(key) DO UPDATE SET value='2'")

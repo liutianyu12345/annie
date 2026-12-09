@@ -50,5 +50,20 @@ class FakeModelClient:
             raise self.responses.pop(0)
         return "收到。"
 
+    async def complete_text_stream(self, system: str, user: str, *, task_id=None,
+                                   max_tokens=2000, meta=None, on_delta=None):
+        """测试用流式：队列头为 str 时整段回调，否则默认回复。"""
+        if self.responses and isinstance(self.responses[0], str):
+            text = self.responses.pop(0)
+        elif self.responses and isinstance(self.responses[0], Exception):
+            raise self.responses.pop(0)
+        else:
+            text = "收到。"
+        if on_delta is not None:
+            res = on_delta(text)
+            if hasattr(res, "__await__"):
+                await res
+        return text
+
     async def check(self):
         return self.check_result

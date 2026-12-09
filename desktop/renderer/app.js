@@ -20,6 +20,7 @@ const STEP_STATUS_ZH = { pending: '等待中', running: '进行中', succeeded: 
 const EVENT_STATUS_ZH = {
   pending: '待处理', applied: '已写入', noop: '无变更',
   needs_clarification: '待澄清', resolved: '已解决', conflict: '版本冲突',
+  replying: '回复中', extracting: '提取中', reply_failed: '回复失败', extraction_failed: '提取失败',
 };
 const REF_TYPE_ZH = { note: '笔记', git: 'Git 提交', memory: '记忆版本', message: '聊天消息' };
 const ERROR_ZH = {
@@ -265,14 +266,25 @@ const state = {
   traceExpanded: new Set(),
   detailsOpen: false,
   runningReportCount: null,
+  // ---- 修复文档：会话树/线程模型/流式/草稿/设置 ----
+  expandedProjectId: null,
+  threadModelPref: null, // 新建会话前暂存的模型选择 {provider_id,model_id}|null
+  modelCatalog: [],
+  activeTurn: null, // {turn_id, attempt_id}
+  streaming: null, // {turn_id, attempt_id, text, seq}
+  drafts: {}, // threadId|new -> {text, version}
+  prefs: { theme: 'system', fontScale: 1, sendKey: 'enter', followNew: true,
+           restoreLast: true, showUsage: true },
+  settingsLoaded: false,
+  learning: null,
+  threadMenuOpen: null,
 };
 
-/* 待处理请求：request_id → {kind:'chat'|'patch'|'report', ...}。
- * 重试沿用同一 request_id 与原输入；终态（成功/澄清/冲突等）后移除。 */
+/* 待处理请求保留原输入，供重试或与后端记录对账。 */
 const pendingRequests = new Map();
+let threadSelection = { id: null };
 
-/* 问题类事件默认展开，保证待澄清/失败始终可见；已生效回执先显示。 */
-const DEFAULT_EXPAND = new Set(['needs_clarification', 'pending', 'conflict']);
+const DEFAULT_EXPAND = new Set(['needs_clarification', 'reply_failed', 'extraction_failed', 'conflict']);
 
 function currentProject() {
   return state.projects.find((p) => p.id === state.projectId) || null;
@@ -437,22 +449,27 @@ function runStatusBadge(status) {
 async function loadProjects() {
   const data = await api('/api/projects');
   state.projects = data.projects || [];
-  if (!state.projectId && state.projects.length) state.projectId = state.projects[0].id;
+  let last = null;
+  try { last = Number(localStorage.getItem('annie.lastProject') || 0); } catch (_) { last = 0; }
+  if (!state.projectId && state.projects.length) {
+    state.projectId = last && state.projects.some((p) => p.id === last)
+      ? last : state.projects[0].id;
+  }
   if (state.projectId && !state.projects.some((p) => p.id === state.projectId)) {
     state.projectId = state.projects.length ? state.projects[0].id : null;
   }
+  state.expandedProjectId = state.expandedProjectId || state.projectId;
 }
 
 async function selectProject(pid) {
   state.projectId = pid;
-  state.threadId = null; state.threads = []; state.messages = []; state.events = [];
+  state.expandedProjectId = pid;
+  try { localStorage.setItem('annie.lastProject', String(pid)); } catch (_) { /* 忽略 */ }
+  state.threads = [];
   state.memories = null; state.runs = []; state.selectedRunId = null;
   state.runDetail = null; state.runFile = null; state.generateRequestId = null;
-  state.expandedEvents.clear(); state.collapsedEvents.clear(); state.traceExpanded.clear();
-  state.followBottom = true; state.chatScrollTop = null;
   closeRunStream();
-  closeThreadStream();
-  renderSidebar();
+  activateThread(null);
   loadRunningReports();
   if (state.view === 'chat') { await loadThreads(); renderChat(); }
   else if (state.view === 'memory') { await loadMemories(); }
@@ -461,34 +478,63 @@ async function selectProject(pid) {
 }
 
 async function loadThreads() {
-  if (!state.projectId) return;
-  const data = await api(`/api/projects/${state.projectId}/threads`);
+  const pid = state.projectId;
+  const selection = threadSelection;
+  if (!pid) return;
+  const data = await api(`/api/projects/${pid}/threads`);
+  if (selection !== threadSelection || pid !== state.projectId) return;
   state.threads = data.threads || [];
   if (!state.threadId && state.threads.length) {
     await selectThread(state.threads[0].id);
   } else if (state.threadId && !state.threads.some((t) => t.id === state.threadId)) {
-    state.threadId = null; state.messages = []; state.events = [];
+    activateThread(null);
   }
   renderSidebar();
 }
 
 async function selectThread(tid) {
+  if (tid !== threadSelection.id) activateThread(tid);
+  await refreshThread();
+}
+
+function activateThread(tid) {
+  threadSelection.stream?.close();
+  clearTimeout(threadSelection.pollTimer);
+  clearTimeout(threadSelection.watchTimer);
+  const selection = { id: tid };
+  threadSelection = selection;
   state.threadId = tid;
+  state.messages = [];
+  state.events = [];
+  state.turns = [];
+  state.threadStats = null;
   state.followBottom = true;
   state.chatScrollTop = null;
+  state.traceScrollTop = null;
   state.expandedEvents.clear();
   state.collapsedEvents.clear();
+  state.traceExpanded.clear();
   state.contextMonitor = null;
-  closeThreadStream();
-  await refreshThread();
-  openThreadStream(tid);
+  state.streaming = null;
+  state.activeTurn = null;
+  state.expandedProjectId = state.projectId;
+  try { localStorage.setItem('annie.lastThread', tid || ''); } catch (_) { /* 忽略 */ }
+  loadDraft();
+  if (tid) openThreadStream(selection);
+  renderSidebar();
+  if (state.view === 'chat') renderChat();
 }
 
 /* 聊天回执与优先事项摘要需要任务标题：惰性缓存当前项目记忆。 */
 function ensureMemoriesCache() {
   if (state.memories || !state.projectId) return;
-  api(`/api/projects/${state.projectId}/memories?include_archived=false`)
-    .then((data) => { state.memories = data; if (state.view === 'chat') renderChat(); })
+  const pid = state.projectId;
+  api(`/api/projects/${pid}/memories?include_archived=false`)
+    .then((data) => {
+      if (state.projectId !== pid) return;
+      state.memories = data;
+      if (state.view === 'chat') renderChat();
+    })
     .catch(() => {});
 }
 
@@ -502,30 +548,57 @@ async function loadRunningReports() {
   } catch (_) { state.runningReportCount = null; }
 }
 
-async function refreshThread() {
-  if (!state.threadId) return;
-  const data = await api(`/api/threads/${state.threadId}/messages`);
-  state.messages = data.messages || [];
-  state.events = data.events || [];
-  state.turns = data.turns || [];
-  ensureMemoriesCache();
-  loadThreadStats();
-  // 清理已终态的聊天待处理请求
-  for (const [rid, p] of Array.from(pendingRequests.entries())) {
-    if (p.kind !== 'chat') continue;
-    const ev = state.events.find((e) => e.request_id === rid);
-    if (ev && ev.status !== 'pending') pendingRequests.delete(rid);
+function refreshThread(selection = threadSelection) {
+  if (!selection.id || selection !== threadSelection) return Promise.resolve(null);
+  if (selection.refresh) {
+    selection.refresh.queued = true;
+    return selection.refresh.promise;
   }
-  renderChat();
+  const refresh = { queued: false };
+  selection.refresh = refresh;
+  refresh.promise = (async () => {
+    do {
+      refresh.queued = false;
+      let data;
+      try {
+        data = await api(`/api/threads/${selection.id}/messages`);
+        if (data?.thread?.id !== selection.id) throw new Error('无法读取会话状态');
+      } catch (err) {
+        if (selection !== threadSelection) return null;
+        if (refresh.queued) continue;
+        throw err;
+      }
+      if (selection !== threadSelection) return null;
+      // 读取期间收到新状态通知时，再拉取一次再更新界面。
+      if (refresh.queued) continue;
+      state.messages = data.messages || [];
+      state.events = data.events || [];
+      state.turns = data.turns || [];
+      // SSE 断线或晚到时以持久化状态收敛：没有运行中的轮次就结束临时气泡
+      if (!state.turns.some((t) => t.status === 'judging')) {
+        state.streaming = null;
+        state.activeTurn = null;
+      }
+      for (const item of threadEventDetails()) reconcilePendingSend(item, selection.id);
+      ensureMemoriesCache();
+      loadThreadStats(selection);
+      if (state.view === 'chat') renderChat();
+      return data;
+    } while (refresh.queued);
+  })().finally(() => { selection.refresh = null; });
+  return refresh.promise;
 }
 
-async function loadThreadStats() {
-  if (!state.threadId) { state.threadStats = null; return; }
-  const tid = state.threadId;
+async function loadThreadStats(selection) {
+  const request = api(`/api/threads/${selection.id}/stats`);
+  selection.statsRequest = request;
   try {
-    const stats = await api(`/api/threads/${tid}/stats`);
-    if (state.threadId === tid) { state.threadStats = stats; if (state.view === 'chat') renderChat(); }
-  } catch (_) { state.threadStats = null; }
+    const stats = await request;
+    if (selection === threadSelection && selection.statsRequest === request) {
+      state.threadStats = stats;
+      if (state.view === 'chat') renderChat();
+    }
+  } catch (_) { /* 下次会话刷新时重试 */ }
 }
 
 function turnForEvent(eventId) {
@@ -539,83 +612,120 @@ function usageForMessage(messageId) {
 
 // ---------- 会话 SSE（judge/澄清/审核计数异步推送；断线回退轮询） ----------
 
-let threadStream = null;
-let threadPollTimer = null;
-
-function closeThreadStream() {
-  if (threadStream) { threadStream.close(); threadStream = null; }
-  if (threadPollTimer) { clearTimeout(threadPollTimer); threadPollTimer = null; }
+function refreshChatStatus(selection) {
+  return refreshThread(selection).catch(() => { scheduleThreadPoll(selection); });
 }
 
-function openThreadStream(threadId) {
-  closeThreadStream();
-  if (!threadId) return;
-  threadStream = new EventSource(`${BASE}/api/threads/${threadId}/events`);
-  const onJudge = (payload) => {
-    if (typeof payload.review_pending === 'number') {
-      state.reviewPending = payload.review_pending;
-      renderSidebar();
-      if (state.view === 'memory' && state.memTab === 'review') loadReview();
+function openThreadStream(selection) {
+  const stream = new EventSource(`${BASE}/api/threads/${selection.id}/events`);
+  selection.stream = stream;
+  const refresh = () => refreshChatStatus(selection);
+  const onResult = (e) => {
+    if (selection !== threadSelection) return;
+    if (e.type === 'snapshot') {
+      clearTimeout(selection.pollTimer);
+      selection.pollTimer = null;
     }
-    if (payload.applied || payload.profile) state.memories = null; // 摘要/详情需刷新
-    if (state.threadId === threadId) refreshThread().catch(() => {});
-    if (state.detailsOpen) loadContextMonitor();
+    try {
+      const payload = JSON.parse(e.data);
+      const pending = payload.review_pending ?? payload.pending;
+      if (typeof pending === 'number') {
+        state.reviewPending = pending;
+        renderSidebar();
+        if (state.view === 'memory' && state.memTab === 'review') loadReview();
+      }
+      if (payload.applied || e.type === 'snapshot') state.memories = null;
+      if (payload.profile && state.view === 'memory' && state.memTab === 'profile') loadProfile();
+    } catch (_) { /* 由消息接口核对持久化状态 */ }
+    refresh().then(() => {
+      if (selection === threadSelection && state.detailsOpen) loadContextMonitor();
+    });
   };
-  threadStream.addEventListener('snapshot', (e) => {
+  const clearStreaming = () => {
+    state.streaming = null;
+    state.activeTurn = null;
+  };
+  stream.addEventListener('delta', (e) => {
+    if (selection !== threadSelection) return;
     try {
       const d = JSON.parse(e.data);
-      if (typeof d.review_pending === 'number') { state.reviewPending = d.review_pending; renderSidebar(); }
+      if (!d.turn_id || !d.text) return;
+      if (state.activeTurn && d.turn_id !== state.activeTurn.turn_id) return;
+      state.streaming = { turnId: d.turn_id, attemptId: d.attempt_id,
+                          text: (state.streaming?.text || '') + d.text };
+      if (state.view === 'chat' && state.chatTab === 'chat') renderChat();
     } catch (_) { /* 忽略 */ }
   });
-  threadStream.addEventListener('replied', () => {
-    if (state.threadId === threadId) refreshThread().catch(() => {});
+  stream.addEventListener('replied', (e) => {
+    clearStreaming();
+    refresh();
   });
-  threadStream.addEventListener('judging', () => {
-    if (state.threadId === threadId) refreshThread().catch(() => {});
+  stream.addEventListener('stopped', () => {
+    clearStreaming();
+    refresh();
+    toast('已停止生成，可复制已生成片段或重试原请求', 'info');
   });
-  threadStream.addEventListener('judged', (e) => {
-    try { onJudge(JSON.parse(e.data)); } catch (_) { /* 忽略 */ }
+  for (const type of ['replying', 'judging', 'judge_failed']) stream.addEventListener(type, refresh);
+  for (const type of ['snapshot', 'judged', 'review']) stream.addEventListener(type, (e) => {
+    if (e.type === 'snapshot') {
+      try {
+        const d = JSON.parse(e.data);
+        if (d.active && d.active.attempt_id) {
+          state.activeTurn = { turn_id: d.turns?.[0]?.id, attempt_id: d.active.attempt_id };
+          state.streaming = { turnId: d.turns?.[0]?.id, attemptId: d.active.attempt_id,
+                              text: d.active.partial || '' };
+        }
+      } catch (_) { /* 忽略 */ }
+    }
+    onResult(e);
   });
-  threadStream.addEventListener('judge_failed', (e) => {
-    let d = {};
-    try { d = JSON.parse(e.data); } catch (_) { /* 忽略 */ }
-    toast(`记忆提取失败：${errorText(d.error)}。回复不受影响，可重试提取。`, 'error');
-    if (state.threadId === threadId) refreshThread().catch(() => {});
-  });
-  threadStream.addEventListener('review', (e) => {
-    try {
-      const d = JSON.parse(e.data);
-      if (typeof d.pending === 'number') { state.reviewPending = d.pending; renderSidebar(); }
-    } catch (_) { /* 忽略 */ }
-  });
-  threadStream.onerror = () => {
-    closeThreadStream();
-    if (state.threadId === threadId) scheduleThreadPoll(threadId);
-  };
+  stream.onerror = () => scheduleThreadPoll(selection);
 }
 
-function scheduleThreadPoll(threadId) {
-  threadPollTimer = setTimeout(async () => {
-    threadPollTimer = null;
-    if (state.threadId !== threadId) return;
+function watchStreamingTurn(selection) {
+  if (!selection || selection !== threadSelection) return;
+  clearTimeout(selection.watchTimer);
+  selection.watchTimer = setTimeout(async () => {
+    selection.watchTimer = null;
+    if (selection !== threadSelection) return;
+    try { await refreshThread(selection); } catch (_) { /* 继续重试 */ }
+    if (state.activeTurn && selection === threadSelection) watchStreamingTurn(selection);
+  }, 1200);
+}
+
+function scheduleThreadPoll(selection) {
+  if (selection !== threadSelection || selection.pollTimer || !selection.id) return;
+  selection.pollTimer = setTimeout(async () => {
+    selection.pollTimer = null;
+    if (selection !== threadSelection) return;
     try {
-      await refreshThread();
+      await refreshThread(selection);
+      if (selection !== threadSelection || selection.stream.readyState === EventSource.OPEN) return;
       const r = await api('/api/review?status=pending');
-      state.reviewPending = r.pending || 0;
-      renderSidebar();
+      if (selection === threadSelection && selection.stream.readyState !== EventSource.OPEN) {
+        state.reviewPending = r.pending || 0;
+        renderSidebar();
+      }
     } catch (_) { /* 继续轮询 */ }
-    if (state.threadId === threadId) scheduleThreadPoll(threadId);
+    scheduleThreadPoll(selection);
   }, 2000);
 }
 
 async function createThread() {
-  const t = await api(`/api/projects/${state.projectId}/threads`, { method: 'POST' });
-  await loadThreads();
-  state.threadId = t.id;
-  state.messages = []; state.events = [];
-  state.followBottom = true;
-  renderChat();
-  renderSidebar();
+  const selection = threadSelection;
+  const body = state.threadModelPref
+    ? { reply_provider_id: state.threadModelPref.provider_id,
+        reply_model_id: state.threadModelPref.model_id }
+    : {};
+  const t = await api(`/api/projects/${state.projectId}/threads`,
+                      { method: 'POST', body });
+  state.threadModelPref = null;
+  if (selection === threadSelection) {
+    state.expandedProjectId = state.projectId;
+    activateThread(t.id);
+    loadThreads().catch(() => {});
+    refreshChatStatus(threadSelection);
+  }
   return t;
 }
 
@@ -680,7 +790,9 @@ function openRunStream(runId) {
   runStream.addEventListener('snapshot', (e) => {
     try {
       const run = JSON.parse(e.data);
-      if (run.id === state.selectedRunId) { state.runDetail = run; renderReport(); }
+      if (run.id !== state.selectedRunId) return;
+      if (['succeeded', 'failed'].includes(run.status)) { finishRun(run); return; }
+      state.runDetail = run; renderReport();
     } catch (_) { /* 忽略坏数据 */ }
   });
   runStream.addEventListener('step', (e) => {
@@ -743,59 +855,131 @@ function finishRun(run) {
 // ---------- 聊天动作 ----------
 
 async function sendChat(content, { replyToEventId = null, requestId = null } = {}) {
-  content = String(content || '').trim();
+  content = String(content || '');
+  if (!requestId) content = content.trim();
   if (!content) { toast('请输入内容', 'error'); return; }
   if (!state.projectId) { toast('请先添加项目', 'error'); return; }
   if (state.sending) return;
-  if (!state.threadId) {
-    try { await createThread(); } catch (err) { handleApiError(err); return; }
-  }
-  const tid = state.threadId;
-  const rid = requestId || crypto.randomUUID();
-  pendingRequests.set(rid, { kind: 'chat', threadId: tid, content, replyToEventId });
   state.sending = true;
-  state.composerDraft = '';
-  state.followBottom = true;
-  renderChat();
   try {
-    const res = await api(`/api/threads/${tid}/messages`, {
-      method: 'POST',
-      body: { request_id: rid, content, reply_to_event_id: replyToEventId },
-    });
-    const ev = res.event || {};
-    const result = res.result || {};
-    if (ev.status === 'pending' || result.last_error) {
-      toast(errorText(result.last_error) + '，可在消息下方重试。', 'error');
-    } else {
-      pendingRequests.delete(rid);
+    if (!state.threadId) {
+      const t = await createThread();
+      if (state.threadId !== t.id) return;
     }
-    if (Array.isArray(result.applied) && result.applied.length) state.memories = null; // 写入后缓存失效
-    if (state.threadId === tid) await refreshThread();
-    openThreadStream(tid);
-    await loadThreads().catch(() => {});
-  } catch (err) {
-    if (err instanceof ApiError) {
-      pendingRequests.delete(rid);
-      if (err.code === 'request_conflict') {
-        toast('请求标识冲突，请作为新请求重新发送。', 'error');
-      } else if (err.code === 'invalid_state') {
-        toast('原澄清事项已处理，无需补答。', 'error');
-        await refreshThread().catch(() => {});
-      } else {
-        handleApiError(err);
+    const selection = threadSelection;
+    const rid = requestId || crypto.randomUUID();
+    const pending = { kind: 'chat', threadId: selection.id, content, replyToEventId, phase: 'sending' };
+    pendingRequests.set(rid, pending);
+    if (!requestId && !replyToEventId) state.composerDraft = '';
+    state.followBottom = true;
+    renderChat();
+
+    let result;
+    try {
+      result = await api(`/api/threads/${selection.id}/messages`, {
+        method: 'POST',
+        body: { request_id: rid, content, reply_to_event_id: replyToEventId },
+      });
+      if (result?.event?.request_id !== rid) throw new Error('未收到完整的发送回执');
+      if (result.streaming) {
+        state.activeTurn = { turn_id: result.turn_id, attempt_id: result.attempt_id };
+        state.streaming = { turnId: result.turn_id, attemptId: result.attempt_id, text: '' };
+        state.composerDraft = '';
+        saveDraft('');
+        pendingRequests.set(rid, { kind: 'chat', threadId: selection.id, content,
+                                   replyToEventId, phase: 'streaming' });
+        if (selection === threadSelection) renderChat();
+        watchStreamingTurn(selection);
+        return;
       }
-    } else {
-      toast('发送失败：无法连接本地后端。重试将沿用原请求。', 'error');
+    } catch (err) {
+      if (err instanceof ApiError && err.status < 500) {
+        pendingRequests.delete(rid);
+        if (selection === threadSelection) {
+          handleApiError(err);
+          refreshChatStatus(selection);
+        }
+        return;
+      }
+      await confirmChatSend(selection, rid, pending);
+      return;
     }
+
+    const assistant = result.assistant_message;
+    const reply = assistant?.thread_id === selection.id && assistant.role === 'assistant' ? assistant : null;
+    const item = chatEventDetail(result.event, result.turn, reply);
+    reconcilePendingSend(item, selection.id);
+    if (pendingRequests.get(rid) === pending) pending.phase = 'unconfirmed';
+    if (selection === threadSelection) {
+      applyChatResponse(item, pending);
+      if (item.phase === 'reply_failed') toastReplyFailure(item);
+      if (item.event.result?.applied?.length) state.memories = null;
+      refreshChatStatus(selection);
+      loadThreads().catch(() => {});
+    } else if (state.threadId === selection.id) {
+      refreshChatStatus(threadSelection);
+    }
+  } catch (err) {
+    handleApiError(err);
   } finally {
     state.sending = false;
-    renderChat();
+    if (state.view === 'chat') renderChat();
   }
 }
 
+function reconcilePendingSend({ event, turn, reply, phase }, threadId) {
+  const p = pendingRequests.get(event.request_id);
+  if (p?.kind === 'chat' && p.threadId === threadId && (reply || turn || phase !== 'replying')) {
+    pendingRequests.delete(event.request_id);
+  }
+}
+
+async function confirmChatSend(selection, rid, pending) {
+  try {
+    const data = await refreshThread(selection) || await api(`/api/threads/${selection.id}/messages`);
+    const item = threadEventDetails(data).find(({ event }) => event.request_id === rid);
+    if (item) {
+      reconcilePendingSend(item, selection.id);
+      if (item.phase === 'reply_failed' && selection === threadSelection) toastReplyFailure(item);
+      if (state.threadId === selection.id) loadThreads().catch(() => {});
+    }
+  } catch (_) { /* 允许沿用原请求标识补发 */ }
+  if (pendingRequests.get(rid) === pending) pending.phase = 'unconfirmed';
+  if (state.threadId === selection.id) refreshChatStatus(threadSelection);
+}
+
+function applyChatResponse({ event, turn, reply }, pending) {
+  const saved = state.events.find((e) => e.id === event.id);
+  if (saved && saved.status !== 'pending') return;
+  const known = turnForEvent(event.id);
+  if (known && (!turn || known.updated_at > turn.updated_at || (known.reply_message_id && !reply))) return;
+  if (event.source_message_id && !state.messages.some((m) => m.id === event.source_message_id)) {
+    upsertChatRecord(state.messages, { id: event.source_message_id, role: 'user',
+      thread_id: pending.threadId, content: pending.content, created_at: event.created_at });
+  }
+  if (reply) upsertChatRecord(state.messages, reply);
+  if (turn) upsertChatRecord(state.turns, turn);
+  upsertChatRecord(state.events, event);
+}
+
+function upsertChatRecord(records, record) {
+  const index = records.findIndex((item) => item.id === record.id);
+  if (index >= 0) records[index] = record;
+  else {
+    records.push(record);
+    records.sort((a, b) => a.id - b.id);
+  }
+}
+
+function toastReplyFailure({ event }) {
+  const error = event.result?.last_error;
+  toast(`回复失败，可在消息下方重试。${error?.message || ''}`, 'error');
+}
+
 function retryChatEvent(eventId) {
-  const ev = state.events.find((e) => e.id === eventId);
-  if (!ev) { toast('找不到原请求事件', 'error'); return; }
+  const item = threadEventDetails().find(({ event }) => event.id === eventId);
+  if (item?.phase !== 'reply_failed') return;
+  const ev = item.event;
   const userMsg = state.messages.find((m) => m.id === ev.source_message_id);
   const pending = pendingRequests.get(ev.request_id);
   const content = (userMsg && userMsg.content) || (pending && pending.content);
@@ -805,7 +989,7 @@ function retryChatEvent(eventId) {
 
 function retryPendingSend(rid) {
   const p = pendingRequests.get(rid);
-  if (!p || p.kind !== 'chat') { toast('原请求已不存在', 'error'); return; }
+  if (p?.kind !== 'chat' || p.threadId !== state.threadId || p.phase !== 'unconfirmed') return;
   sendChat(p.content, { replyToEventId: p.replyToEventId, requestId: rid });
 }
 
@@ -1256,7 +1440,7 @@ function switchView(view) {
   state.view = view;
   document.querySelectorAll('[data-nav-view]').forEach((b) =>
     b.classList.toggle('active', b.dataset.navView === view));
-  ['chat', 'memory', 'report', 'model', 'config', 'usage'].forEach((v) => {
+  ['chat', 'memory', 'report', 'model', 'config', 'usage', 'settings'].forEach((v) => {
     document.getElementById(`view-${v}`).classList.toggle('hidden', v !== view);
   });
   renderCurrentView();
@@ -1264,11 +1448,16 @@ function switchView(view) {
     loadMemories().catch(handleApiError);
     loadReview();
     loadProfile();
+    loadLearning().catch(() => {});
   }
   if (view === 'report' && state.projectId) loadRuns().catch(handleApiError);
   if (view === 'model') { loadModelStatus().catch(handleApiError); loadProviders(); }
   if (view === 'config') loadProviders();
   if (view === 'usage') loadUsage();
+  if (view === 'settings') {
+    loadSettings();
+    loadProviders();
+  }
 }
 
 function renderCurrentView() {
@@ -1278,6 +1467,7 @@ function renderCurrentView() {
   else if (state.view === 'report') renderReport();
   else if (state.view === 'config') renderConfig();
   else if (state.view === 'usage') renderUsage();
+  else if (state.view === 'settings') renderSettings();
   else renderModel();
 }
 
@@ -1305,27 +1495,28 @@ function applyCompact() {
 function renderSidebar() {
   const root = document.getElementById('sidebar');
   const q = state.wsSearch.trim().toLowerCase();
-  const projects = q
-    ? state.projects.filter((p) => p.name.toLowerCase().includes(q))
-    : state.projects;
-  const tree = projects.map((p) => {
-    const expanded = p.id === state.projectId;
+  const expandedId = state.expandedProjectId || state.projectId;
+  const tree = state.projects.map((p) => {
+    const expanded = p.id === expandedId;
     let sessions = '';
     if (expanded) {
       const threads = q
-        ? state.threads.filter((t) => (t.preview || '').toLowerCase().includes(q) || p.name.toLowerCase().includes(q))
+        ? state.threads.filter((t) => ((t.title || t.preview || '').toLowerCase().includes(q)))
         : state.threads;
-      sessions = `<div class="tree-sessions">${threads.map((t) => `
-        <div class="tree-session ${t.id === state.threadId ? 'active' : ''}" data-action="select-thread" data-id="${esc(t.id)}" role="button" tabindex="0" title="${esc(t.preview || `会话 #${t.id}`)}">
-          <span class="t">${esc(t.preview || `会话 #${t.id}`)}</span>
+      const rows = threads.map((t) => `
+        <div class="tree-session ${t.id === state.threadId ? 'active' : ''}" data-action="select-thread" data-id="${esc(t.id)}" role="button" tabindex="0" title="${esc(t.title || t.preview || `会话 #${t.id}`)}">
+          <span class="t">${esc(t.title || t.preview || `会话 #${t.id}`)}</span>
           <span class="tree-time">${esc(fmtRelative(t.last_message_at || t.created_at))}</span>
-        </div>`).join('') || '<div class="tree-empty">暂无会话</div>'}</div>`;
+          <button class="thread-more" data-action="thread-more" data-id="${esc(t.id)}" data-popover aria-label="会话操作" title="会话操作">⋯</button>
+        </div>`).join('');
+      sessions = `<div class="tree-sessions">${rows || '<div class="tree-empty">暂无会话</div>'}</div>`;
     }
     return `<div class="tree-project">
       <button class="tree-project-row ${expanded ? 'expanded' : ''}" data-action="select-project-tree" data-id="${esc(p.id)}" aria-expanded="${expanded}">
         ${icon('folder', 15)}<span class="p-name">${esc(p.name)}</span><span class="chev">${icon('chev', 12)}</span>
       </button>${sessions}</div>`;
   }).join('');
+  const searchBlock = q ? renderSearchResults() : '';
   const configured = (state.modelConfig && state.modelConfig.configured) || (state.modelStatus && state.modelStatus.configured);
   root.innerHTML = `
     <div class="brand"><img src="${MASCOT}" alt=""><span class="brand-name">安妮 ANNIE</span></div>
@@ -1339,10 +1530,13 @@ function renderSidebar() {
       <button class="ws-icon-btn ${state.wsSearchOpen ? 'active' : ''}" data-action="ws-search-toggle" aria-label="搜索项目与会话" title="搜索">${icon('search', 14)}</button>
       <button class="ws-icon-btn" data-action="add-project" aria-label="添加项目" title="添加项目">${icon('addproj', 15)}</button>
     </div>
-    ${state.wsSearchOpen ? `<div class="ws-search"><input type="text" id="ws-search-input" placeholder="搜索项目名或会话预览" value="${esc(state.wsSearch)}"></div>` : ''}
-    <div class="ws-tree">${tree || '<div class="tree-empty">尚未添加项目<br>点击右上图标添加</div>'}</div>
+    ${state.wsSearchOpen ? `<div class="ws-search"><input type="text" id="ws-search-input" placeholder="搜索项目名、会话标题或预览" value="${esc(state.wsSearch)}"></div>` : ''}
+    <div class="ws-tree">${searchBlock}${tree || '<div class="tree-empty">尚未添加项目<br>点击右上图标添加</div>'}</div>
     <div class="ws-foot">
       <div class="backend-line"><span class="dot ${state.backendAlive && !state.backendRestarting ? '' : 'bad'}"></span>${state.backendRestarting ? '本地后端重启中' : state.backendAlive ? '本地后端在线' : '本地后端离线'}</div>
+      <button class="model-entry ${state.view === 'settings' ? 'active' : ''}" data-action="nav" data-view="settings">
+        <span aria-hidden="true">⚙</span> 设置
+      </button>
       <button class="model-entry ${state.view === 'model' || state.view === 'config' ? 'active' : ''}" data-action="nav" data-view="model" data-nav-view="model">
         ${icon('target', 14)} 模型状态<span class="m-state">${configured ? '已配置›' : '未配置›'}</span>
       </button>
@@ -1358,11 +1552,140 @@ function renderSidebar() {
 
 function sessionTitle() {
   if (!state.threadId) return currentProject() ? '开始新会话' : '欢迎使用安妮 ANNIE';
-  // 会话标题＝首条用户消息（空则「会话 #id」）
+  const t = state.threads.find((x) => x.id === state.threadId);
+  if (t && t.title) return t.title;
   const firstUser = state.messages.find((m) => m.role === 'user');
   if (firstUser && firstUser.content) return firstUser.content;
-  const t = state.threads.find((x) => x.id === state.threadId);
   return t && t.preview ? t.preview : `会话 #${state.threadId}`;
+}
+
+/* ---------- 草稿（按项目/会话/新会话保存） ---------- */
+function draftKey() {
+  return state.threadId ? `thread:${state.threadId}` : `new:${state.projectId || 0}`;
+}
+function loadDraft() {
+  const d = state.drafts[draftKey()];
+  state.composerDraft = d ? d.text : '';
+}
+function saveDraft(text) {
+  state.drafts[draftKey()] = { text, version: Date.now() };
+  persistDrafts();
+}
+function persistDrafts() {
+  try { localStorage.setItem('annie.drafts', JSON.stringify(state.drafts)); } catch (_) { /* 忽略 */ }
+}
+function restoreDrafts() {
+  try { state.drafts = JSON.parse(localStorage.getItem('annie.drafts') || '{}') || {}; } catch (_) { state.drafts = {}; }
+}
+
+/* ---------- 会话模型（线程覆盖 / 跟随默认） ---------- */
+function threadModelLabel() {
+  const t = state.threads.find((x) => x.id === state.threadId);
+  if (t && t.effective_model) {
+    const m = t.effective_model;
+    if (m.source === 'thread') return `${m.provider_id} / ${m.model_id}`;
+    if (m.source === 'role') return `跟随默认 · ${m.model_id}`;
+    return m.model_id ? `跟随环境变量 · ${m.model_id}` : '未配置模型';
+  }
+  if (state.threadModelPref) return `${state.threadModelPref.provider_id} / ${state.threadModelPref.model_id}`;
+  return activeModelLabel();
+}
+async function saveThreadModel(override) {
+  if (!state.threadId) {
+    state.threadModelPref = override;
+    renderChat();
+    return;
+  }
+  try {
+    const updated = await api(`/api/threads/${state.threadId}/model`, {
+      method: 'PATCH', body: { model_override: override },
+    });
+    state.threads = state.threads.map((t) => t.id === updated.id ? { ...t, ...updated } : t);
+    renderSidebar();
+    renderChat();
+    toast(override ? '已切换本会话回复模型' : '已恢复跟随默认回复模型', 'success');
+  } catch (err) {
+    if (err instanceof ApiError && err.body?.error?.code === 'invalid_model') {
+      toast('该模型已失效，请重新选择或恢复默认', 'error');
+    } else handleApiError(err);
+  }
+}
+
+/* ---------- 逐条回执 ---------- */
+function receiptsHtmlFor(messageId) {
+  const turn = state.turns.find((t) => t.reply_message_id === messageId);
+  const receipts = turn && Array.isArray(turn.receipts) ? turn.receipts : [];
+  if (!receipts.length) return '';
+  return `<div class="receipts">${receipts.map((r, i) => {
+    const scope = r.scope === 'personal' ? '个人跨会话' : '本项目跨会话';
+    const label = r.type === 'review' ? '待审核'
+      : r.type === 'noop' ? (r.text || '本轮无新增记忆')
+        : `已记住 · ${r.text}`;
+    const badge = r.type === 'profile' ? '个人画像'
+      : r.type === 'review' ? '待审核' : r.type === 'noop' ? '记忆' : '项目记忆';
+    return `<button class="receipt-chip ${r.type}" data-action="receipt-open"
+        data-turn-id="${esc(turn.id)}" data-index="${i}">
+        <span class="receipt-dot"></span>${esc(label)}
+        <span class="receipt-scope">${esc(scope)}</span>
+        <span class="badge gray">${esc(badge)}</span></button>`;
+  }).join('')}</div>`;
+}
+function turnForMessage(messageId) {
+  return state.turns.find((t) => t.reply_message_id === messageId) || null;
+}
+async function openReceipt(turnId, index) {
+  const turn = state.turns.find((t) => t.id === turnId);
+  const r = turn && turn.receipts ? turn.receipts[index] : null;
+  if (!r) return;
+  if (r.type === 'review') {
+    closeAllModals();
+    state.memTab = 'review';
+    switchView('memory');
+    return;
+  }
+  let quote = '';
+  let sourceLine = '';
+  if (r.evidence_message_id) {
+    try {
+      const src = await api(`/api/messages/${r.evidence_message_id}`);
+      quote = src.message?.content || '';
+      sourceLine = src.thread?.deleted ? '来源会话已删除'
+        : `来源会话：${esc(src.thread?.title || src.thread?.preview || '#' + src.message.thread_id)}`;
+    } catch (_) { /* 原文可能不可读 */ }
+  }
+  pushModal('记忆回执', `
+    <div class="receipt-detail">
+      <div class="kv"><span class="k">内容</span><span class="v">${esc(r.text || '')}</span></div>
+      <div class="kv"><span class="k">类型</span><span class="v">${esc(r.type === 'profile' ? '个人画像' : r.type === 'review' ? '待审核' : '项目记忆')}</span></div>
+      <div class="kv"><span class="k">作用范围</span><span class="v">${esc(r.scope === 'personal' ? '个人跨会话' : '本项目跨会话')}</span></div>
+      ${r.version ? `<div class="kv"><span class="k">版本</span><span class="v">v${esc(r.version)}</span></div>` : ''}
+      ${quote ? `<div class="receipt-quote">「${esc(quote)}」</div>` : ''}
+      ${sourceLine ? `<div class="small-text muted">${sourceLine}</div>` : ''}
+    </div>`, '<button class="btn" data-action="modal-close">关闭</button>');
+}
+
+/* ---------- 搜索（项目名/会话标题/预览） ---------- */
+function renderSearchResults() {
+  const q = state.wsSearch.trim().toLowerCase();
+  if (!q) return '';
+  const rows = [];
+  for (const p of state.projects) {
+    if (p.name.toLowerCase().includes(q)) {
+      rows.push(`<button class="search-item" data-action="search-open-project" data-id="${esc(p.id)}">
+        ${icon('folder', 13)}<span>${esc(p.name)}</span><span class="small-text muted">项目</span></button>`);
+    }
+    if (p.id !== state.projectId) continue;
+    for (const t of state.threads) {
+      const title = t.title || t.preview || '';
+      if (p.name.toLowerCase().includes(q) || title.toLowerCase().includes(q)) {
+        rows.push(`<button class="search-item" data-action="search-open-thread" data-id="${esc(t.id)}">
+          ${icon('doc', 13)}<span>${esc(title || `会话 #${t.id}`)}</span>
+          <span class="small-text muted">${esc(p.name)}</span></button>`);
+      }
+    }
+  }
+  return rows.length ? `<div class="search-results">${rows.join('')}</div>`
+    : '<div class="search-results"><div class="tree-empty">没有匹配的项目或会话</div></div>';
 }
 
 function clarifyCount() {
@@ -1396,7 +1719,7 @@ function renderChat() {
   const prevScroll = box ? box.scrollTop : state.chatScrollTop;
   const follow = state.followBottom;
   const title = sessionTitle();
-  const sendEnabled = !!p && !state.sending && !!state.composerDraft.trim();
+  const sendEnabled = !!p && !state.sending && !state.activeTurn && !!state.composerDraft.trim();
   if (needsOnboarding() || state.providersError) {
     root.innerHTML = `<div class="onboard-overlay">${onboardingHtml()}</div>`;
     return;
@@ -1434,9 +1757,9 @@ function renderChat() {
               ${p ? '' : 'disabled'}>${esc(state.composerDraft)}</textarea>
             <div class="composer-bar">
               <button class="plus-btn" data-action="plus-menu" data-popover aria-label="工具菜单" title="工具菜单">＋</button>
-              <button class="model-picker" data-action="picker-open" data-popover aria-label="选择模型" title="选择模型">${icon('target', 13)}<span class="m-name">${esc(activeModelLabel())}</span>${icon('chevdown', 12)}</button>
-              <span class="kbd-hint">Enter 发送 · Shift+Enter 换行</span>
-              <button class="send-btn" data-action="send-message" aria-label="发送" ${sendEnabled ? '' : 'disabled'}>发送 ${icon('send', 14)}</button>
+              <button class="model-picker" data-action="picker-open" data-popover aria-label="选择回复模型" title="选择本会话回复模型">${icon('target', 13)}<span class="m-name">${esc(threadModelLabel())}</span>${icon('chevdown', 12)}</button>
+              <span class="kbd-hint">${state.prefs.sendKey === 'ctrl_enter' ? 'Ctrl+Enter 发送 · Enter 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
+              ${state.activeTurn ? `<button class="send-btn stop" data-action="stop-generation" aria-label="停止生成">停止 ■</button>` : `<button class="send-btn" data-action="send-message" aria-label="发送" ${sendEnabled ? '' : 'disabled'}>发送 ${icon('send', 14)}</button>`}
             </div>
           </div>
         </div>
@@ -1486,15 +1809,20 @@ function renderMessages() {
   if (!state.threadId) {
     return '<div class="empty-tip">选择或新建一个会话开始对话。<br>项目记忆会在会话之间延续。</div>';
   }
-  const evByMsg = new Map();
+  const details = threadEventDetails();
+  const eventByMessage = new Map();
+  const requestIds = new Set();
   const orphans = [];
-  for (const ev of state.events) {
-    const amid = ev.result && ev.result.assistant_message_id;
-    if (amid) evByMsg.set(amid, ev); else orphans.push(ev);
+  for (const item of details) {
+    const messageId = item.reply?.id || item.event.source_message_id;
+    requestIds.add(item.event.request_id);
+    if (messageId) eventByMessage.set(messageId, item);
+    else orphans.push(item);
   }
   let html = '';
   if (!state.messages.length) html += '<div class="empty-tip">新会话已就绪。试试「这个项目现在做到哪了」。</div>';
   for (const m of state.messages) {
+    const item = eventByMessage.get(m.id);
     if (m.role === 'user') {
       html += `
         <div class="msg user" id="msg-${esc(m.id)}">
@@ -1502,32 +1830,42 @@ function renderMessages() {
           <div class="msg-role-time"><span>${esc(fmtClock(m.created_at))}</span></div>
         </div>`;
     } else {
-      const ev = evByMsg.get(m.id);
       html += `
         <div class="msg assistant" id="msg-${esc(m.id)}">
           <div class="annie-head"><img src="${MASCOT}" alt=""><span class="a-name">安妮</span><span class="a-time">${esc(fmtClock(m.created_at))}</span></div>
           <div class="md-body">${mdToHtml(m.content)}</div>
           <div class="msg-actions">
             <button class="msg-action-btn" data-action="copy-message" data-message-id="${esc(m.id)}" aria-label="复制回复" title="复制">${icon('copy', 14)}</button>
-            ${ev ? `<button class="link-btn" data-action="msg-source" data-event-id="${esc(ev.id)}">来源</button>` : ''}
-            ${usageHtmlFor(m.id)}
+            ${item ? `<button class="link-btn" data-action="msg-source" data-event-id="${esc(item.event.id)}">来源</button>` : ''}
+            ${state.prefs.showUsage ? usageHtmlFor(m.id) : ''}
           </div>
+          ${receiptsHtmlFor(m.id)}
         </div>`;
-      if (ev) html += eventRowHtml(ev);
     }
+    if (item && item.phase !== 'noop') html += eventRowHtml(item);
   }
-  for (const ev of orphans) html += eventRowHtml(ev);
-  // 网络失败、尚未落库的发送请求
+  for (const item of orphans) {
+    if (item.phase !== 'noop') html += eventRowHtml(item);
+  }
+  if (state.streaming && state.streaming.turnId) {
+    const text = state.streaming.text || '';
+    html += `<div class="msg assistant streaming" id="msg-streaming">
+      <div class="annie-head"><img src="${MASCOT}" alt=""><span class="a-name">安妮</span><span class="a-time">正在回复…</span></div>
+      <div class="md-body">${text ? mdToHtml(text) : '<span class="typing-dots">正在生成…</span>'}</div>
+    </div>`;
+  }
   for (const [rid, p] of pendingRequests) {
-    if (p.kind === 'chat' && p.threadId === state.threadId && !state.events.some((e) => e.request_id === rid)) {
-      html += `<div class="panel-row failed expanded">
-        <div class="panel-head"><span class="status-icon err">!</span>
-          <span class="panel-summary">发送失败：${esc(p.content)}</span></div>
+    if (p.kind !== 'chat' || p.threadId !== state.threadId) continue;
+    if (p.phase === 'unconfirmed') {
+      html += `<div class="panel-row expanded">
+        <div class="panel-head"><span class="status-icon mute">…</span>
+          <span class="panel-summary">发送结果待确认 · ${esc(p.content)}</span></div>
         <div class="panel-body"><button class="btn small" data-action="retry-pending-send" data-request-id="${esc(rid)}" ${state.sending ? 'disabled' : ''}>重试（沿用原请求）</button></div>
       </div>`;
+    } else if (!requestIds.has(rid)) {
+      html += '<div class="typing">安妮正在处理…</div>';
     }
   }
-  if (state.sending) html += '<div class="typing">安妮正在处理…</div>';
   return html;
 }
 
@@ -1545,69 +1883,88 @@ function activeModelLabel() {
   return `${p ? p.name : a.provider_id} / ${a.model_id}`;
 }
 
-function eventSummary(ev) {
+function chatEventDetail(event, turn, reply) {
+  let phase = event.status;
+  if (phase === 'pending') {
+    if (reply && turn?.status === 'judged') phase = 'noop';
+    else if (reply && turn?.status === 'failed') phase = 'extraction_failed';
+    else if (reply) phase = 'extracting';
+    else if (turn ? turn.status === 'failed' : event.result?.last_error) phase = 'reply_failed';
+    else phase = 'replying';
+  }
+  return { event, turn, reply, phase };
+}
+
+function threadEventDetails({ events = [], turns = [], messages = [] } = state) {
+  const turnsByEvent = new Map(turns.map((t) => [t.event_id, t]));
+  const replies = new Map(messages.filter((m) => m.role === 'assistant').map((m) => [m.id, m]));
+  return events.map((event) => {
+    const turn = turnsByEvent.get(event.id);
+    const replyId = turn ? turn.reply_message_id
+      : event.status !== 'pending' ? event.result?.assistant_message_id : null;
+    return chatEventDetail(event, turn, replies.get(replyId));
+  });
+}
+
+function eventSummary({ event: ev, phase }) {
   const result = ev.result || {};
-  switch (ev.status) {
+  switch (phase) {
     case 'applied': {
       const first = (result.applied || [])[0];
       return first ? valueSummary(first.kind, first.value) : `已写入 ${(result.applied || []).length} 项记忆更新`;
     }
-    case 'noop': return '本次没有记忆变更';
+    case 'noop': return '本次没有项目记忆变更';
     case 'needs_clarification': return (result.clarification && result.clarification.question) || '需要进一步确认';
     case 'resolved': return `已解决${result.clarification && result.clarification.question ? `：${result.clarification.question}` : ''}`;
-    case 'pending': {
-      const turn = turnForEvent(ev.id);
-      if (turn && turn.status === 'failed' && turn.reply_message_id) return '记忆提取失败（回复不受影响）';
-      if (turn && (turn.status === 'judging' || turn.status === 'replied')) return '记忆提取中…';
-      return result.last_error ? errorText(result.last_error) : '这次请求尚未完成';
-    }
+    case 'replying': return '安妮正在回复…';
+    case 'extracting': return '正在提取记忆…';
+    case 'reply_failed': return '回复失败';
+    case 'extraction_failed': return '记忆提取失败';
     case 'conflict': return '这条记忆已更新';
-    default: return EVENT_STATUS_ZH[ev.status] || ev.status;
+    default: return EVENT_STATUS_ZH[phase] || phase;
   }
 }
 
-function eventIconInfo(ev) {
-  switch (ev.status) {
-    case 'applied': case 'resolved': return { cls: 'ok', glyph: '✓' };
-    case 'needs_clarification': return { cls: 'warn', glyph: '?' };
-    case 'conflict': return { cls: 'warn', glyph: '⚠' };
-    case 'pending': {
-      const turn = turnForEvent(ev.id);
-      if (turn && (turn.status === 'judging' || turn.status === 'replied')) return { cls: 'mute', glyph: '…' };
-      return { cls: 'err', glyph: '!' };
-    }
-    default: return { cls: 'mute', glyph: '–' };
+function eventIconInfo(phase) {
+  switch (phase) {
+    case 'applied': case 'resolved': return { cls: 'ok', glyph: '✓', badge: 'green' };
+    case 'needs_clarification': return { cls: 'warn', glyph: '?', badge: 'amber' };
+    case 'conflict': return { cls: 'warn', glyph: '⚠', badge: 'amber' };
+    case 'reply_failed': case 'extraction_failed': return { cls: 'err', glyph: '!', badge: 'red' };
+    case 'replying': case 'extracting': return { cls: 'mute', glyph: '…', badge: 'gray' };
+    default: return { cls: 'mute', glyph: '–', badge: 'gray' };
   }
 }
 
-function eventExpanded(ev) {
-  if (state.collapsedEvents.has(ev.id)) return false;
-  return state.expandedEvents.has(ev.id) || DEFAULT_EXPAND.has(ev.status);
+function eventExpanded(id, phase) {
+  if (state.collapsedEvents.has(id)) return false;
+  return state.expandedEvents.has(id) || DEFAULT_EXPAND.has(phase);
 }
 
-function eventRowHtml(ev) {
-  const expanded = eventExpanded(ev);
-  const info = eventIconInfo(ev);
+function eventRowHtml(item) {
+  const { event: ev, phase } = item;
+  const expanded = eventExpanded(ev.id, phase);
+  const info = eventIconInfo(phase);
   const result = ev.result || {};
   const firstApplied = (result.applied || [])[0];
-  const rowCls = ev.status === 'needs_clarification' ? 'clarify'
-    : ev.status === 'pending' ? 'failed' : ev.status === 'conflict' ? 'conflict' : '';
+  const rowCls = phase === 'needs_clarification' ? 'clarify'
+    : phase === 'conflict' ? 'conflict' : info.cls === 'err' ? 'failed' : '';
   return `<div class="panel-row ${rowCls} ${expanded ? 'expanded' : ''}" id="event-${esc(ev.id)}">
     <div class="panel-head">
       <button class="panel-toggle" data-action="toggle-event" data-event-id="${esc(ev.id)}" aria-expanded="${expanded}">
         <span class="status-icon ${info.cls}">${info.glyph}</span>
-        ${ev.status === 'needs_clarification' ? '<span class="badge amber">需要确认</span>' : ''}
-        <span class="panel-summary">${esc(eventSummary(ev))}</span>
+        ${phase === 'needs_clarification' ? '<span class="badge amber">需要确认</span>' : ''}
+        <span class="panel-summary">${esc(eventSummary(item))}</span>
         <span class="panel-time">${esc(fmtClock(ev.handled_at || ev.created_at))}</span>
         <span class="panel-chevron">${icon('chevdown', 14)}</span>
       </button>
       ${firstApplied ? `<button class="link-btn" data-action="open-item-source" data-item-id="${esc(firstApplied.item_id)}" data-version="${esc(firstApplied.version)}">查看来源›</button>` : ''}
     </div>
-    ${expanded ? `<div class="panel-body">${eventBodyHtml(ev)}</div>` : ''}
+    ${expanded ? `<div class="panel-body">${eventBodyHtml(item)}</div>` : ''}
   </div>`;
 }
 
-function eventBodyHtml(ev) {
+function eventBodyHtml({ event: ev, phase }) {
   const result = ev.result || {};
   let html = '';
   if (Array.isArray(result.applied) && result.applied.length) {
@@ -1619,7 +1976,7 @@ function eventBodyHtml(ev) {
         <button class="link-btn" data-action="open-item-source" data-item-id="${esc(a.item_id)}" data-version="${esc(a.version)}">查看来源›</button>
       </div>`).join('');
   }
-  if (ev.status === 'needs_clarification' && result.clarification) {
+  if (phase === 'needs_clarification' && result.clarification) {
     const c = result.clarification;
     html += `<div class="clarify-q">${esc(c.question)}</div>
       <div class="clarify-options">${(c.options || []).map((o) =>
@@ -1628,27 +1985,20 @@ function eventBodyHtml(ev) {
         <input type="text" id="clarify-input-${esc(ev.id)}" placeholder="也可以直接输入回答…" aria-label="补答输入">
         <button class="btn small primary" data-action="clarify-submit" data-event-id="${esc(ev.id)}" ${state.sending ? 'disabled' : ''}>提交补答</button>
       </div>`;
-  } else if (ev.status === 'resolved') {
+  } else if (phase === 'resolved') {
     html += `<div class="resolved-note">✓ 已解决${result.resolved_by_event_id ? '（已补答）' : ''}</div>`;
-  } else if (ev.status === 'pending') {
-    const turn = turnForEvent(ev.id);
-    if (turn && turn.status === 'failed' && turn.reply_message_id) {
-      const err = result.last_error;
-      html += `<div class="error-note">记忆提取失败${err ? `：${esc(err.message || errorText(err))}` : ''}。回复不受影响，可重试提取。</div>
-        <button class="btn small" data-action="retry-extraction" data-event-id="${esc(ev.id)}">重试提取</button>`;
-    } else if (turn && (turn.status === 'judging' || turn.status === 'replied')) {
-      html += '<div class="small-text muted">记忆提取中…（后台 judge 完成后自动出现回执或澄清卡）</div>';
-    } else {
-      const err = result.last_error;
-      html += `<div class="error-note">${esc(err ? (err.message || errorText(err)) : '可重试原请求。')}${err && err.code ? `（${esc(err.code)}）` : ''}</div>
-        <button class="btn small" data-action="retry-chat" data-event-id="${esc(ev.id)}" ${state.sending ? 'disabled' : ''}>重试（沿用原请求）</button>`;
-    }
-  } else if (ev.status === 'conflict') {
+  } else if (phase === 'extraction_failed' || phase === 'reply_failed') {
+    const err = result.last_error;
+    const extraction = phase === 'extraction_failed';
+    html += `<div class="error-note">${esc(err?.message || (err ? errorText(err) : '可重试此操作。'))}${err?.code ? `（${esc(err.code)}）` : ''}</div>
+      ${extraction ? `<button class="btn small" data-action="retry-extraction" data-event-id="${esc(ev.id)}">重试提取</button>`
+        : `<button class="btn small" data-action="retry-chat" data-event-id="${esc(ev.id)}" ${state.sending ? 'disabled' : ''}>重试（沿用原请求）</button>`}`;
+  } else if (phase === 'conflict') {
     const c = result.conflict || {};
     html += `<div class="conflict-note"><strong>这条记忆已更新</strong>（当前 v${esc(c.current_version)}）：${esc(valueSummary(c.kind, c.current_value))}</div>
       <button class="btn small" data-action="nav" data-view="memory">去记忆面板查看</button>`;
-  } else if (ev.status === 'noop') {
-    html += '<div class="small-text muted">本次没有记忆变更。</div>';
+  } else if (phase === 'noop') {
+    html += '<div class="small-text muted">本次没有项目记忆变更。</div>';
   }
   if (ev.source_message_id) {
     html += `<div style="margin-top:8px"><button class="link-btn" data-action="goto-source-message" data-message-id="${esc(ev.source_message_id)}">查看来源消息</button></div>`;
@@ -1657,10 +2007,10 @@ function eventBodyHtml(ev) {
 }
 
 /* 事件详情弹窗（静态，避免与页面输入框 id 冲突） */
-function eventDetailStaticHtml(ev) {
+function eventDetailStaticHtml({ event: ev, phase }) {
   const result = ev.result || {};
   let html = `<div class="small-text muted" style="margin-bottom:8px">
-    <span class="badge blue">${esc(EVENT_STATUS_ZH[ev.status] || ev.status)}</span>
+    <span class="badge ${eventIconInfo(phase).badge}">${esc(EVENT_STATUS_ZH[phase] || phase)}</span>
     · ${esc(fmtTime(ev.created_at))}</div>`;
   if (Array.isArray(result.applied) && result.applied.length) {
     html += result.applied.map((a) => `
@@ -1675,7 +2025,7 @@ function eventDetailStaticHtml(ev) {
       html += `<button class="btn small" data-action="locate-event" data-event-id="${esc(ev.id)}">到对话中回答</button>`;
     }
   }
-  if (result.last_error) {
+  if (result.last_error && (phase === 'reply_failed' || phase === 'extraction_failed')) {
     html += `<div class="error-note" style="margin-top:8px">${esc(result.last_error.message || errorText(result.last_error))}</div>`;
   }
   if (result.conflict) {
@@ -1691,18 +2041,19 @@ function eventDetailStaticHtml(ev) {
 
 function renderTrace() {
   if (!state.events.length) return '<div class="empty-tip">本会话暂无记忆事件。<br>发送消息后，写入、澄清与重试会在这里按时间记录。</div>';
-  return state.events.map((ev) => {
+  return threadEventDetails().map((item) => {
+    const { event: ev, phase } = item;
     const expanded = state.traceExpanded.has(ev.id);
-    const info = eventIconInfo(ev);
+    const info = eventIconInfo(phase);
     return `<div class="trace-item">
       <button class="trace-head" data-action="toggle-trace" data-event-id="${esc(ev.id)}" aria-expanded="${expanded}">
         <span class="status-icon ${info.cls}">${info.glyph}</span>
-        <span class="badge ${ev.status === 'applied' || ev.status === 'resolved' ? 'green' : ev.status === 'pending' ? 'red' : ev.status === 'needs_clarification' || ev.status === 'conflict' ? 'amber' : 'gray'}">${esc(EVENT_STATUS_ZH[ev.status] || ev.status)}</span>
-        <span class="t-sum">${esc(eventSummary(ev))}</span>
+        <span class="badge ${info.badge}">${esc(EVENT_STATUS_ZH[phase] || phase)}</span>
+        <span class="t-sum">${esc(eventSummary(item))}</span>
         <span class="t-time">${esc(fmtTime(ev.created_at))}</span>
         <span class="panel-chevron">${icon('chevdown', 14)}</span>
       </button>
-      ${expanded ? `<div class="trace-body">${eventBodyHtml(ev)}</div>` : ''}
+      ${expanded ? `<div class="trace-body">${eventBodyHtml(item)}</div>` : ''}
     </div>`;
   }).join('');
 }
@@ -1753,16 +2104,18 @@ function drawerHtml() {
 
 async function loadContextMonitor() {
   if (!state.threadId) { state.contextMonitor = null; return; }
-  const tid = state.threadId;
+  const selection = threadSelection;
   const lastUser = [...state.messages].reverse().find((m) => m.role === 'user');
   const query = lastUser ? lastUser.content : '';
+  const request = api(`/api/profile/context?thread_id=${selection.id}&query=${encodeURIComponent(query)}`);
+  selection.contextRequest = request;
   try {
-    const data = await api(`/api/profile/context?thread_id=${tid}&query=${encodeURIComponent(query)}`);
-    if (state.threadId === tid) {
+    const data = await request;
+    if (selection === threadSelection && selection.contextRequest === request) {
       state.contextMonitor = data;
       if (state.detailsOpen && state.view === 'chat') renderChat();
     }
-  } catch (_) { state.contextMonitor = null; }
+  } catch (_) { /* 等待后续刷新 */ }
 }
 
 function locateEvent(eventId) {
@@ -1795,7 +2148,37 @@ function renderMemory() {
     </div>`;
   const body = state.memTab === 'review' ? renderReviewTab()
     : state.memTab === 'profile' ? renderProfileTab() : renderMemoryItems();
-  root.innerHTML = head + `<div class="page-scroll"><div class="page-col">${body}</div></div>`;
+  root.innerHTML = head + `<div class="page-scroll"><div class="page-col">${learningHtml()}${body}</div></div>`;
+}
+
+function learningHtml() {
+  const l = state.learning;
+  if (!l) return '';
+  const c = l.counts || {};
+  const job = l.job;
+  const total = (c.analyzed || 0) + (c.pending || 0) + (c.failed || 0);
+  const pct = total ? Math.min(100, Math.round(((c.analyzed || 0) / total) * 100)) : 0;
+  const status = job ? ({ queued: '排队中', running: '分析中', done: '已完成', failed: '失败' }[job.status] || job.status) : '';
+  return `<div class="card learning-card">
+    <div class="mem-title" style="justify-content:space-between">
+      <h3 style="margin:0;font-size:14px">记忆学习</h3>
+      <span class="small-text muted">${job ? `最近任务 #${esc(job.id)} · ${esc(status)}` : '尚未运行重新分析'}</span>
+    </div>
+    <div class="learning-stats">
+      <span>已分析 <strong>${fmtNum(c.analyzed || 0)}</strong></span>
+      <span>待处理 <strong>${fmtNum(c.pending || 0)}</strong></span>
+      <span>待审核 <strong>${fmtNum(c.review_pending || 0)}</strong></span>
+      <span>失败 <strong>${fmtNum(c.failed || 0)}</strong></span>
+    </div>
+    <div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div>
+    <div class="config-actions">
+      <button class="btn small" data-action="learning-project" ${job && job.status === 'running' ? 'disabled' : ''}>重新分析本项目会话</button>
+      <button class="btn small" data-action="learning-all" ${job && job.status === 'running' ? 'disabled' : ''}>重新分析全部会话</button>
+      ${job && job.status === 'failed' ? `<button class="btn small" data-action="learning-retry" data-id="${esc(job.id)}">重试失败项</button>` : ''}
+      <button class="btn small" data-action="learning-refresh">刷新进度</button>
+    </div>
+    <p class="small-text muted" style="margin:6px 0 0">按消息去重，重复分析只补未完成部分；全部会话分析只更新个人画像并进入待审核。</p>
+  </div>`;
 }
 
 function renderMemoryItems() {
@@ -2814,7 +3197,296 @@ async function savePrices() {
   } catch (err) { handleApiError(err); }
 }
 
-// ---------- 事件委托 ----------
+// ---------- 偏好（本地 IPC + 后端设置）与记忆学习 ----------
+
+function persistPrefs() {
+  try { localStorage.setItem('annie.prefs', JSON.stringify(state.prefs)); } catch (_) { /* 忽略 */ }
+  if (BRIDGE && BRIDGE.setPreferences) BRIDGE.setPreferences(state.prefs).catch(() => {});
+}
+
+function loadPrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('annie.prefs') || 'null');
+    if (saved) state.prefs = { ...state.prefs, ...saved };
+  } catch (_) { /* 忽略 */ }
+}
+
+function applyPrefs() {
+  const p = state.prefs;
+  document.documentElement.dataset.theme = p.theme || 'system';
+  document.body.classList.toggle('font-large', Number(p.fontScale) > 1.05);
+  document.body.classList.toggle('font-small', Number(p.fontScale) < 0.96);
+}
+
+async function saveBackendSetting(patch) {
+  try {
+    state.settings = await api('/api/settings', { method: 'PUT', body: patch });
+    state.settingsLoaded = true;
+    if (state.view === 'settings') renderSettings();
+    if (state.view === 'chat') renderChat();
+    toast('设置已保存', 'success');
+  } catch (err) { handleApiError(err); }
+}
+
+async function loadLearning() {
+  if (!state.projectId) { state.learning = null; return; }
+  try {
+    state.learning = await api(`/api/memory/analysis?project_id=${state.projectId}&scope=project`);
+  } catch (_) { state.learning = null; }
+  if (state.view === 'memory') renderMemory();
+}
+
+async function startLearning(scope) {
+  try {
+    if (scope === 'project') {
+      await api('/api/memory/analysis', { method: 'POST',
+        body: { scope: 'project', project_id: state.projectId } });
+      toast('已开始重新分析本项目会话', 'success');
+    } else {
+      await api('/api/memory/analysis', { method: 'POST', body: { scope: 'all' } });
+      toast('已开始分析全部会话（结果进入个人画像）', 'success');
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) toast('已有分析任务在运行', 'error');
+    else handleApiError(err);
+  }
+  await loadLearning();
+  scheduleLearningPoll();
+}
+
+let learningPoll = null;
+function scheduleLearningPoll() {
+  clearTimeout(learningPoll);
+  learningPoll = setTimeout(async () => {
+    await loadLearning();
+    if (state.learning && state.learning.job
+        && ['queued', 'running'].includes(state.learning.job.status)) scheduleLearningPoll();
+    else if (state.view === 'memory') loadMemories().catch(() => {});
+  }, 1200);
+}
+
+async function retryLearning(jobId) {
+  try {
+    await api(`/api/memory/analysis/${jobId}/retry`, { method: 'POST' });
+    toast('已重试失败项', 'success');
+    await loadLearning();
+    scheduleLearningPoll();
+  } catch (err) { handleApiError(err); }
+}
+
+// ---------- 会话操作：重命名 / 删除 / 停止生成 ----------
+
+function openThreadRename(tid) {
+  const t = state.threads.find((x) => x.id === tid);
+  const value = (t && (t.title || t.preview)) || '';
+  pushModal('重命名会话', `
+    <label class="field"><span>会话名称</span>
+      <input type="text" id="rename-input" maxlength="120" value="${esc(value)}"></label>
+    <p class="small-text muted">工作区、聊天标题与搜索都使用该名称；清空后恢复首条消息预览。</p>`,
+    `<button class="btn" data-action="modal-close">取消</button>
+     <button class="btn primary" data-action="rename-thread-submit" data-id="${esc(tid)}">保存</button>`);
+  const input = document.getElementById('rename-input');
+  if (input) { input.focus(); input.select(); }
+}
+
+async function submitThreadRename() {
+  const input = document.getElementById('rename-input');
+  if (!input) return;
+  const id = Number(input.dataset.threadId || (state.renameId || 0));
+  const btn = document.querySelector('[data-action="rename-thread-submit"]');
+  const tid = btn ? Number(btn.dataset.id) : id;
+  const title = input.value.trim();
+  try {
+    const updated = await api(`/api/threads/${tid}`, { method: 'PATCH', body: { title } });
+    state.threads = state.threads.map((t) => t.id === tid ? { ...t, ...updated } : t);
+    closeAllModals();
+    renderSidebar();
+    if (state.view === 'chat') renderChat();
+    toast('会话已重命名', 'success');
+  } catch (err) { handleApiError(err); }
+}
+
+function confirmDeleteThread(tid) {
+  const t = state.threads.find((x) => x.id === tid);
+  const title = (t && (t.title || t.preview)) || `会话 #${tid}`;
+  state.deleteThreadId = tid;
+  pushModal('删除会话', `
+    <p>确定删除会话「<strong>${esc(title)}</strong>」？</p>
+    <p class="small-text muted">会话将从工作区移除；底层记录用于保留既有项目记忆、个人画像证据与周报的来源追溯。删除期间正在进行的回复需要先结束。</p>`,
+    `<button class="btn" data-action="modal-close">取消</button>
+     <button class="btn danger" data-action="delete-thread-confirm">删除会话</button>`);
+}
+
+async function doDeleteThread() {
+  const tid = state.deleteThreadId;
+  if (!tid) return;
+  try {
+    await api(`/api/threads/${tid}`, { method: 'DELETE' });
+    closeAllModals();
+    state.deleteThreadId = null;
+    state.threads = state.threads.filter((t) => t.id !== tid);
+    if (state.threadId === tid) {
+      state.threadId = null;
+      state.messages = []; state.events = []; state.turns = []; state.threadStats = null;
+      closeThreadStream();
+      state.threadModelPref = null;
+    }
+    renderSidebar();
+    await loadThreads();
+    if (!state.threadId && state.threads.length) {
+      await selectThread(state.threads[0].id);
+    } else if (state.view === 'chat') renderChat();
+    toast('会话已删除', 'success');
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      toast('会话有正在进行的回复或提取，请完成后再删除', 'error');
+      return;
+    }
+    handleApiError(err);
+  }
+}
+
+async function stopGeneration() {
+  if (!state.activeTurn) return;
+  try {
+    await api(`/api/threads/${state.threadId}/turns/${state.activeTurn.turn_id}/stop`, {
+      method: 'POST', body: { attempt_id: state.activeTurn.attempt_id },
+    });
+    toast('正在停止生成…', 'info');
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      state.activeTurn = null; state.streaming = null;
+      await refreshChatStatus(threadSelection);
+    } else handleApiError(err);
+  }
+}
+
+/* ---------- 会话模型选择器（线程级） ---------- */
+
+function showThreadModelPicker(anchor) {
+  const t = state.threads.find((x) => x.id === state.threadId);
+  const hasOverride = !!(t && t.model_override) || (!state.threadId && !!state.threadModelPref);
+  const groups = (state.providers || []).filter((p) => p.enabled).map((p) => {
+    const items = (p.models || []).map((m) => {
+      const sel = t && t.model_override
+        && t.model_override.provider_id === p.id && t.model_override.model_id === m.id;
+      return `<button class="popover-item picker-item ${sel ? 'active' : ''}"
+          data-action="picker-select" data-provider="${esc(p.id)}" data-model="${esc(m.id)}">
+        <span class="p-main">${esc(m.name || m.id)}${sel ? ' ✓' : ''}</span>
+        <span class="p-sub">${m.context_window ? `${esc(fmtNum(m.context_window))} ctx` : '上下文未知'} · ${esc(m.id)}</span>
+      </button>`;
+    }).join('');
+    return `<div class="picker-group"><div class="picker-group-name">${esc(p.name)}</div>${items}</div>`;
+  }).join('');
+  const root = document.getElementById('popover-root');
+  root.innerHTML = `<div class="popover picker-pop" role="menu">
+    <button class="popover-item ${hasOverride ? '' : 'active'}" data-action="picker-follow">
+      <span class="p-main">跟随默认回复模型</span>
+      <span class="p-sub">在设置 › 模型与服务中管理默认与角色</span>
+    </button>
+    ${groups || '<div class="popover-item muted">无可用服务商，请先配置</div>'}</div>`;
+  root.classList.remove('hidden');
+  const pop = root.firstElementChild;
+  const r = anchor.getBoundingClientRect();
+  const left = Math.min(Math.max(8, r.left), window.innerWidth - pop.offsetWidth - 8);
+  let top = r.top - pop.offsetHeight - 6;
+  if (top < 8) top = Math.min(r.bottom + 6, window.innerHeight - pop.offsetHeight - 8);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+}
+
+/* ---------- 设置页（分区） ---------- */
+
+function renderSettings() {
+  const root = document.getElementById('view-settings');
+  if (!root) return;
+  const s = state.settings || {};
+  const p = state.prefs;
+  const section = state.settingsSection || 'appearance';
+  const nav = [
+    ['appearance', '外观'], ['chat', '聊天操作'], ['persona', '回复个性化'],
+    ['memory', '记忆'], ['model', '模型与服务'], ['usage', '用量与费用'],
+    ['report', '周报与导出'], ['diagnostics', '应用与诊断'],
+  ].map(([k, label]) => `<button class="settings-nav-item ${section === k ? 'active' : ''}"
+      data-action="settings-section" data-section="${k}">${label}</button>`).join('');
+  const on = (v) => v ? '开启' : '关闭';
+  let body = '';
+  if (section === 'appearance') {
+    body = `<div class="card"><h3>外观</h3>
+      <div class="settings-row"><span>主题</span>
+        ${['system', 'light', 'dark'].map((t) =>
+          `<button class="btn small ${p.theme === t ? 'primary' : ''}" data-action="set-theme" data-theme="${t}">${t === 'system' ? '跟随系统' : t === 'light' ? '浅色' : '深色'}</button>`).join('')}
+      </div>
+      <div class="settings-row"><span>字号</span>
+        ${[['1', '标准'], ['1.1', '较大'], ['0.92', '较小']].map(([v, l]) =>
+          `<button class="btn small ${String(p.fontScale) === v ? 'primary' : ''}" data-action="set-font" data-scale="${v}">${l}</button>`).join('')}
+      </div></div>`;
+  } else if (section === 'chat') {
+    body = `<div class="card"><h3>聊天操作</h3>
+      <div class="settings-row"><span>流式回复</span><button class="btn small" data-action="toggle-pref" data-key="streaming">${on(s.streaming === 'on')}</button></div>
+      <div class="settings-row"><span>发送键</span>
+        <button class="btn small ${s.send_key !== 'ctrl_enter' ? 'primary' : ''}" data-action="set-send-key" data-value="enter">Enter 发送</button>
+        <button class="btn small ${s.send_key === 'ctrl_enter' ? 'primary' : ''}" data-action="set-send-key" data-value="ctrl_enter">Ctrl+Enter 发送</button></div>
+      <div class="settings-row"><span>跟随新回复</span><button class="btn small" data-action="toggle-pref" data-key="followNew">${on(p.followNew)}</button></div>
+      <div class="settings-row"><span>启动恢复上次会话</span><button class="btn small" data-action="toggle-pref" data-key="restoreLast">${on(p.restoreLast)}</button></div>
+      <div class="settings-row"><span>显示用量</span><button class="btn small" data-action="toggle-pref" data-key="showUsage">${on(p.showUsage)}</button></div>
+    </div>`;
+  } else if (section === 'persona') {
+    const tones = [['natural', '自然'], ['relaxed', '轻松'], ['professional', '专业']];
+    const verbs = [['adaptive', '自适应'], ['concise', '简洁'], ['detailed', '详细']];
+    body = `<div class="card"><h3>回复个性化</h3>
+      <label class="field"><span>称呼（可空）</span><input type="text" id="settings-nickname" maxlength="40" value="${esc(s.nickname || '')}"></label>
+      <div class="settings-row"><span>语气</span>${tones.map(([v, l]) =>
+        `<button class="btn small ${s.tone === v ? 'primary' : ''}" data-action="set-tone" data-value="${v}">${l}</button>`).join('')}</div>
+      <div class="settings-row"><span>详略</span>${verbs.map(([v, l]) =>
+        `<button class="btn small ${s.verbosity === v ? 'primary' : ''}" data-action="set-verbosity" data-value="${v}">${l}</button>`).join('')}</div>
+      <div class="config-actions"><button class="btn primary" data-action="save-persona">保存偏好</button></div>
+      <p class="small-text muted">本轮明确要求优先于偏好；偏好以设置保存为准。</p>
+    </div>`;
+  } else if (section === 'memory') {
+    body = `<div class="card"><h3>记忆</h3>
+      <div class="settings-row"><span>自动学习</span><button class="btn small" data-action="toggle-setting" data-key="auto_learn">${on(s.auto_learn !== false)}</button></div>
+      <div class="settings-row"><span>回复使用个人画像</span><button class="btn small" data-action="toggle-setting" data-key="use_profile">${on(s.use_profile !== false)}</button></div>
+      <div class="settings-row"><span>审核模式</span>
+        <button class="btn small ${s.review_mode !== 'manual' ? 'primary' : ''}" data-action="set-review-mode" data-value="auto">自动（可靠写入）</button>
+        <button class="btn small ${s.review_mode === 'manual' ? 'primary' : ''}" data-action="set-review-mode" data-value="manual">全人工审核</button></div>
+      <div class="settings-row"><span>提取模式</span>
+        <button class="btn small ${s.extraction_mode !== 'sync_fallback' ? 'primary' : ''}" data-action="set-extraction-mode" data-value="async">异步（推荐）</button>
+        <button class="btn small ${s.extraction_mode === 'sync_fallback' ? 'primary' : ''}" data-action="set-extraction-mode" data-value="sync_fallback">同步回退</button></div>
+      <div class="config-actions"><button class="btn small" data-action="nav" data-view="memory">打开长期记忆页</button></div>
+    </div>`;
+  } else if (section === 'model') {
+    body = `<div class="card"><h3>模型与服务</h3>
+      <div class="kv"><span class="k">当前回复模型</span><span class="v">${esc((s.active && (s.active.model_id || '')) || '未配置')}</span></div>
+      <p class="small-text muted">服务商、模型目录与角色覆盖在服务商管理中编辑；聊天输入框的选择只作用于当前会话。</p>
+      <div class="config-actions">
+        <button class="btn primary" data-action="nav" data-view="config">服务商管理</button>
+        <button class="btn" data-action="nav" data-view="model">连接诊断</button>
+      </div></div>`;
+  } else if (section === 'usage') {
+    body = `<div class="card"><h3>用量与费用</h3>
+      <p class="small-text muted">按日/按模型用量、调用明细与单价设置集中在消费计量页。</p>
+      <button class="btn primary" data-action="nav" data-view="usage">打开消费计量</button></div>`;
+  } else if (section === 'report') {
+    body = `<div class="card"><h3>周报与导出</h3>
+      <p class="small-text muted">个人默认栏目与项目覆盖在记忆页的「周报偏好」中维护；生效栏目按项目覆盖个人默认。</p>
+      <div class="config-actions">
+        <button class="btn" data-action="nav" data-view="memory">编辑周报偏好</button>
+        <button class="btn" data-action="open-exports">打开导出目录</button>
+      </div></div>`;
+  } else {
+    body = `<div class="card"><h3>应用与诊断</h3>
+      <div class="kv"><span class="k">版本</span><span class="v">${esc(s.version || '0.2.1')}</span></div>
+      <div class="kv"><span class="k">后端状态</span><span class="v">${state.backendAlive ? '在线' : '离线'}</span></div>
+      <div class="kv"><span class="k">数据目录</span><span class="v mono">${esc(s.data_dir || '')}</span></div>
+      <div class="config-actions"><button class="btn" data-action="open-data">打开数据目录</button></div>
+    </div>`;
+  }
+  root.innerHTML = `<div class="page-head"><h2>设置</h2><span class="spacer"></span></div>
+    <div class="settings-layout"><div class="settings-nav">${nav}</div>
+    <div class="settings-body">${body}</div></div>`;
+}
+
 
 const POPOVER_ACTIONS = new Set(['chat-overflow', 'plus-menu', 'popup-menu']);
 
@@ -2866,9 +3538,7 @@ const actions = {
   },
   'toggle-event': (el) => {
     const id = Number(el.dataset.eventId);
-    const ev = state.events.find((e) => e.id === id);
-    if (!ev) return;
-    if (eventExpanded(ev)) {
+    if (el.getAttribute('aria-expanded') === 'true') {
       state.collapsedEvents.add(id);
       state.expandedEvents.delete(id);
     } else {
@@ -2900,8 +3570,8 @@ const actions = {
     toast(await copyText(m.content) ? '已复制回复' : '复制失败', 'success');
   },
   'msg-source': (el) => {
-    const ev = state.events.find((e) => e.id === Number(el.dataset.eventId));
-    if (ev) pushModal('事件详情与来源', eventDetailStaticHtml(ev));
+    const item = threadEventDetails().find(({ event }) => event.id === Number(el.dataset.eventId));
+    if (item) pushModal('事件详情与来源', eventDetailStaticHtml(item));
   },
   'locate-event': (el) => locateEvent(Number(el.dataset.eventId)),
   'ws-search-toggle': () => {
@@ -2913,22 +3583,58 @@ const actions = {
   'select-project-tree': async (el) => {
     const pid = Number(el.dataset.id);
     if (state.view !== 'chat') switchView('chat');
-    if (pid !== state.projectId) {
-      try { await selectProject(pid); } catch (err) { handleApiError(err); }
+    if (pid === state.projectId) {
+      state.expandedProjectId = state.expandedProjectId === pid ? null : pid;
+      renderSidebar();
+      return;
     }
+    try {
+      await selectProject(pid);
+      state.expandedProjectId = pid;
+      renderSidebar();
+    } catch (err) { handleApiError(err); }
     if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); }
   },
   'new-thread': async () => {
-    try { await createThread(); toast('已新建会话', 'success'); }
-    catch (err) { handleApiError(err); }
+    try {
+      switchView('chat');
+      const t = await createThread();
+      state.expandedProjectId = state.projectId;
+      state.threadModelPref = null;
+      state.chatTab = 'chat';
+      state.composerFocused = true;
+      renderSidebar();
+      if (state.view === 'chat') renderChat();
+      toast('已新建会话', 'success');
+    } catch (err) { handleApiError(err); }
   },
   'select-thread': async (el) => {
     try {
       if (state.view !== 'chat') switchView('chat');
+      state.expandedProjectId = state.projectId;
       await selectThread(Number(el.dataset.id));
       if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); }
     } catch (err) { handleApiError(err); }
   },
+  'thread-more': (el) => showPopover(el, [
+    { label: '重命名', action: 'rename-thread', id: el.dataset.id, icon: icon('doc', 14) },
+    { label: '删除会话', action: 'delete-thread', id: el.dataset.id, icon: icon('x', 14) },
+  ]),
+  'rename-thread': (el) => openThreadRename(Number(el.dataset.id)),
+  'rename-thread-submit': () => submitThreadRename(),
+  'delete-thread': (el) => confirmDeleteThread(Number(el.dataset.id)),
+  'delete-thread-confirm': () => doDeleteThread(),
+  'search-open-project': async (el) => {
+    try { await selectProject(Number(el.dataset.id)); state.expandedProjectId = state.projectId; renderSidebar(); }
+    catch (err) { handleApiError(err); }
+  },
+  'search-open-thread': async (el) => {
+    try { switchView('chat'); await selectThread(Number(el.dataset.id)); }
+    catch (err) { handleApiError(err); }
+  },
+  'receipt-open': (el) => openReceipt(Number(el.dataset.turnId), Number(el.dataset.index)),
+  'stop-generation': () => stopGeneration(),
+  'nav-settings': () => switchView('settings'),
   'send-message': () => {
     const input = document.getElementById('composer-input');
     const content = input ? input.value : state.composerDraft;
@@ -2967,6 +3673,7 @@ const actions = {
   'model-check': () => runModelCheck(),
   'model-refresh': () => { loadModelStatus().catch(handleApiError); loadProviders(); },
   'more-menu': (el) => showPopover(el, [
+    { label: '设置', action: 'nav', view: 'settings', icon: '⚙' },
     { label: '消费计量', action: 'nav', view: 'usage', icon: icon('doc', 14) },
     { label: '模型状态', action: 'nav', view: 'model', icon: icon('target', 14) },
   ]),
@@ -2986,15 +3693,50 @@ const actions = {
   'profile-edit-submit': () => submitProfileEdit(),
   'profile-edit-reload': () => reloadProfileLatest(),
   'retry-extraction': async (el) => {
+    const selection = threadSelection;
+    const id = Number(el.dataset.eventId);
+    const item = threadEventDetails().find(({ event }) => event.id === id);
+    if (item?.phase !== 'extraction_failed') return;
+    el.disabled = true;
     try {
-      await api(`/api/events/${Number(el.dataset.eventId)}/retry-extraction`, { method: 'POST' });
-      toast('已重新提交提取', 'success');
-      await refreshThread();
-    } catch (err) { handleApiError(err); }
+      await api(`/api/events/${id}/retry-extraction`, { method: 'POST' });
+    } catch (err) {
+      if (selection === threadSelection && err.code !== 'invalid_state') handleApiError(err);
+    } finally {
+      await refreshChatStatus(selection);
+      el.disabled = false;
+    }
   },
   'ctx-refresh': () => loadContextMonitor(),
-  'picker-open': (el) => showPicker(el),
-  'picker-select': (el) => selectModel(el.dataset.provider, el.dataset.model),
+  'settings-section': (el) => { state.settingsSection = el.dataset.section; renderSettings(); },
+  'set-theme': (el) => { state.prefs.theme = el.dataset.theme; persistPrefs(); applyPrefs(); renderSettings(); },
+  'set-font': (el) => { state.prefs.fontScale = Number(el.dataset.scale); persistPrefs(); applyPrefs(); renderSettings(); },
+  'toggle-pref': (el) => {
+    const k = el.dataset.key;
+    state.prefs[k] = !state.prefs[k];
+    persistPrefs(); applyPrefs(); renderSettings();
+    if (state.view === 'chat') renderChat();
+  },
+  'toggle-setting': (el) => saveBackendSetting({ [el.dataset.key]: !state.settings[el.dataset.key] }),
+  'set-send-key': (el) => saveBackendSetting({ send_key: el.dataset.value }),
+  'set-tone': (el) => saveBackendSetting({ tone: el.dataset.value }),
+  'set-verbosity': (el) => saveBackendSetting({ verbosity: el.dataset.value }),
+  'set-review-mode': (el) => saveBackendSetting({ review_mode: el.dataset.value }),
+  'set-extraction-mode': (el) => saveBackendSetting({ extraction_mode: el.dataset.value }),
+  'save-persona': () => {
+    const nick = document.getElementById('settings-nickname');
+    saveBackendSetting({ nickname: nick ? nick.value.trim() : '' });
+  },
+  'open-exports': () => { if (BRIDGE && BRIDGE.openPath) BRIDGE.openPath(state.settings.exports_dir); },
+  'open-data': () => { if (BRIDGE && BRIDGE.openPath) BRIDGE.openPath(state.settings.data_dir); },
+  'learning-refresh': () => loadLearning().catch(handleApiError),
+  'learning-project': () => startLearning('project'),
+  'learning-all': () => startLearning('all'),
+  'learning-retry': (el) => retryLearning(Number(el.dataset.id)),
+  'onboarding-settings': () => { state.onboardingDismissed = true; switchView('settings'); },
+  'picker-open': (el) => showThreadModelPicker(el),
+  'picker-follow': () => saveThreadModel(null),
+  'picker-select': (el) => saveThreadModel({ provider_id: el.dataset.provider, model_id: el.dataset.model }),
   'provider-new': () => openProviderForm(null),
   'provider-edit': (el) => openProviderForm((state.providers || []).find((p) => p.id === el.dataset.id)),
   'provider-save': () => saveProvider(),
@@ -3078,6 +3820,7 @@ document.addEventListener('change', (e) => {
 document.addEventListener('input', (e) => {
   if (e.target.id === 'composer-input') {
     state.composerDraft = e.target.value;
+    saveDraft(e.target.value);
     autosizeComposer(e.target);
     updateComposerControls();
   } else if (e.target.id === 'ws-search-input') {
@@ -3097,14 +3840,23 @@ document.addEventListener('focusout', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.target.id === 'composer-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+  if (e.target.id === 'composer-input' && e.key === 'Enter' && !e.shiftKey
+      && !e.isComposing && e.keyCode !== 229) {
+    const ctrl = state.settings.send_key === 'ctrl_enter';
+    if (ctrl && !(e.ctrlKey || e.metaKey)) return; // Ctrl+Enter 模式：Enter 换行
     e.preventDefault();
-    if (!state.sending) sendChat(e.target.value);
+    if (!state.sending && !state.activeTurn) sendChat(e.target.value);
     return;
   }
   if ((e.target.classList && e.target.classList.contains('tree-session')) && (e.key === 'Enter' || e.key === ' ')) {
     e.preventDefault();
     actions['select-thread'](e.target);
+    return;
+  }
+  if ((e.target.classList && e.target.classList.contains('tree-project-row'))
+      && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault();
+    actions['select-project-tree'](e.target);
     return;
   }
   if (e.key === 'Escape') {
@@ -3195,19 +3947,34 @@ const requestedInitialView = INITIAL_VIEW_MAP[
 
 async function init() {
   applyResponsive();
+  restoreDrafts();
+  loadPrefs();
+  applyPrefs();
+  if (BRIDGE && BRIDGE.getPreferences) {
+    BRIDGE.getPreferences().then((p) => {
+      if (p) { state.prefs = { ...state.prefs, ...p }; applyPrefs(); }
+    }).catch(() => {});
+  }
   try {
     await loadProjects();
     if (state.projectId) await loadThreads();
+    if (state.projectId) {
+      let last = null;
+      try { last = Number(localStorage.getItem('annie.lastThread') || 0); } catch (_) { last = 0; }
+      const target = last && state.threads.some((t) => t.id === last)
+        ? last : (state.threads[0] ? state.threads[0].id : null);
+      if (target && state.prefs.restoreLast !== false) await selectThread(target);
+    }
   } catch (err) {
     toast('初始化失败：' + (err.message || '无法连接本地后端'), 'error');
   }
-  openThreadStream(state.threadId);
   loadModelStatus().catch(() => {});
   loadModelConfig();
   loadProviders();
-  loadSettings();
+  loadSettings().then(() => { if (state.view === 'settings') renderSettings(); });
   loadReview();
   loadRunningReports();
+  loadLearning().catch(() => {});
   renderCurrentView();
   if (requestedInitialView !== 'chat') switchView(requestedInitialView);
 }

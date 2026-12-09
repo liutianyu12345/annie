@@ -41,17 +41,21 @@ async def run_judge(app, turn_id: int) -> None:
     conn = app.state.conn
     bus = app.state.bus
     row = conn.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone()
-    if not row:
+    if not row or row["status"] not in ("replied", "judging"):
         return
     turn = dict(row)
     thread = ms.get_thread(conn, turn["thread_id"])
     project_id = thread["project_id"]
     key = f"thread-{thread['id']}"
-    event = ms.get_event(conn, turn["event_id"]) if turn["event_id"] else None
-    msg = ms.get_message(conn, event["source_message_id"]) \
-        if event and event["source_message_id"] else None
-    content = msg["content"] if msg else ""
-    message_id = msg["id"] if msg else None
+    if not turn["event_id"] or not ms.find_assistant_reply(conn, thread["id"], turn["reply_message_id"]):
+        return
+    event = ms.get_event(conn, turn["event_id"])
+    if event["status"] != "pending" or event["source"] != "chat" or event["request_id"] != turn["request_id"]:
+        return
+    msg = ms.get_message(conn, event["source_message_id"])
+    if msg["thread_id"] != thread["id"] or msg["role"] != "user":
+        raise ServiceError("invalid_state", "记忆事件的来源消息与轮次不匹配", 409)
+    content, message_id = msg["content"], msg["id"]
     conn.execute("UPDATE turns SET status='judging', updated_at=? WHERE id=?",
                  (ms.now_ms(), turn_id))
     bus.publish(key, {"type": "judging", "turn_id": turn_id})
@@ -61,7 +65,7 @@ async def run_judge(app, turn_id: int) -> None:
     mem = ms.list_memories(conn, project_id)
     injected = profile.search(conn, content, project_id)
     reply_context = None
-    if event and event["reply_to_event_id"]:
+    if event["reply_to_event_id"]:
         orig = ms.get_event(conn, event["reply_to_event_id"])
         ores = ms.jloads(orig["result_json"]) or {}
         reply_context = {"original_event_id": orig["id"],
@@ -71,8 +75,6 @@ async def run_judge(app, turn_id: int) -> None:
             reply_context["original_user_message"] = om["content"]
     payload = {"user_message": content, "current_memories": mem["items"],
                "profile_injected": injected, "reply_context": reply_context}
-    out = None
-    last_err = None
     for attempt in range(2):
         try:
             raw = await client.complete_json(
@@ -81,24 +83,38 @@ async def run_judge(app, turn_id: int) -> None:
             out = JudgeOutput.model_validate(raw)
             break
         except ServiceError as e:
-            last_err = e
-            if e.code != "invalid_output":
-                break
+            if e.code != "invalid_output" or attempt == 1:
+                raise
         except ValidationError as e:
-            last_err = ServiceError("invalid_output", f"judge 输出无法校验：{e}", 502, retryable=True)
-        except Exception as e:
-            last_err = ServiceError("invalid_output", f"judge 调用异常：{e}", 502, retryable=True)
-    if out is None:
-        conn.execute("UPDATE turns SET status='failed', updated_at=? WHERE id=?",
-                     (ms.now_ms(), turn_id))
-        bus.publish(key, {"type": "judge_failed", "turn_id": turn_id,
-                          "error": last_err.to_dict() if last_err else {"code": "invalid_output"}})
-        return
+            if attempt == 1:
+                raise ServiceError("invalid_output", "提取结果无法校验", 502, retryable=True) from e
 
     content_norm = _strip_ws(content)
     candidate_ids = {i["id"] for i in mem["items"]}
     changes, clar = [], None
+    receipts: list[dict] = []
     applied_profile = 0
+    status_zh = {"todo": "待办", "doing": "进行中", "blocked": "阻塞",
+                 "done": "已完成", "cancelled": "已取消"}
+
+    def _update_receipt(payload: dict, reason: str | None = None) -> dict:
+        kind = payload.get("kind")
+        value = payload.get("value") or {}
+        if kind == "task":
+            text = f"任务 · {value.get('title', '')} · {status_zh.get(value.get('status'), value.get('status', ''))}"
+        elif kind == "focus":
+            text = "优先事项 · " + ("已更新" if value.get("task_id") else "已清空")
+        elif kind == "decision":
+            text = f"决定 · {value.get('text', '')}"
+        else:
+            text = "周报偏好 · " + "、".join(value.get("sections") or [])
+        scope = "personal" if payload.get("scope") == "personal" else "project"
+        if reason:
+            return {"type": "review", "text": text + "（待审核）", "reason": reason,
+                    "scope": scope, "evidence_message_id": message_id}
+        return {"type": "memory", "kind": kind, "text": text, "scope": scope,
+                "evidence_message_id": message_id}
+
     for u in out.updates:
         payload_u = {"type": "project", "kind": u.kind, "item_id": u.item_id,
                      "item_key": u.item_key, "value": u.value, "scope": u.scope}
@@ -107,15 +123,18 @@ async def run_judge(app, turn_id: int) -> None:
         if review.is_suppressed(conn, payload_u):
             continue
         if not evidence_ok or not candidate_ok:
-            review.enqueue(conn, turn_id, project_id, payload_u,
-                           [{"message_id": message_id, "quote": u.evidence}],
-                           "证据不足" if not evidence_ok else "候选不匹配")
+            rid = review.enqueue(conn, turn_id, project_id, payload_u,
+                                 [{"message_id": message_id, "quote": u.evidence}],
+                                 "证据不足" if not evidence_ok else "候选不匹配")
+            receipts.append({**_update_receipt(payload_u, "证据不足" if not evidence_ok else "候选不匹配"),
+                             "review_id": rid})
             continue
         if review_mode == "manual" or u.confidence != "high" or u.sensitive:
-            review.enqueue(conn, turn_id, project_id, payload_u,
-                           [{"message_id": message_id, "quote": u.evidence}],
-                           "全人工审核" if review_mode == "manual"
-                           else ("敏感候选" if u.sensitive else "低置信"))
+            reason = ("全人工审核" if review_mode == "manual"
+                      else ("敏感候选" if u.sensitive else "低置信"))
+            rid = review.enqueue(conn, turn_id, project_id, payload_u,
+                                 [{"message_id": message_id, "quote": u.evidence}], reason)
+            receipts.append({**_update_receipt(payload_u, reason), "review_id": rid})
             continue
         if u.kind == "focus" and (u.value or {}).get("task_id"):
             task = next((i for i in mem["items"] if i["id"] == u.value["task_id"]), None)
@@ -124,8 +143,7 @@ async def run_judge(app, turn_id: int) -> None:
                 options = [{"item_id": c["id"], "label": c["value"]["title"]}
                            for c in mem["items"] if c["kind"] == "task"
                            and c["value"].get("status") in ms.FOCUS_ELIGIBLE_STATUSES]
-                zh = {"todo": "待办", "doing": "进行中", "blocked": "阻塞",
-                      "done": "已完成", "cancelled": "已取消"}.get(status, status)
+                zh = status_zh.get(status, status)
                 clar = {"question": f"「{(task or {}).get('value', {}).get('title', '该任务')}」当前为{zh}，"
                                     f"不能作为优先事项。要改为其他任务吗？",
                         "options": options, "kind": "focus_target"}
@@ -138,42 +156,73 @@ async def run_judge(app, turn_id: int) -> None:
         evidence_ok = bool(c.evidence) and _strip_ws(c.evidence) in content_norm
         if review.is_suppressed(conn, payload_c):
             continue
+        scope = "personal" if c.scope == "personal" else "project"
+        base = {"type": "profile", "dimension": c.dimension, "text": c.text,
+                "scope": scope, "evidence_message_id": message_id}
         if not evidence_ok:
-            review.enqueue(conn, turn_id, project_id, payload_c,
-                           [{"message_id": message_id, "quote": c.evidence}], "证据不足")
+            rid = review.enqueue(conn, turn_id, project_id, payload_c,
+                                 [{"message_id": message_id, "quote": c.evidence}], "证据不足")
+            receipts.append({**base, "type": "review", "text": c.text + "（待审核）",
+                             "reason": "证据不足", "review_id": rid})
             continue
         if review_mode == "manual" or c.confidence != "high" or c.sensitive:
-            review.enqueue(conn, turn_id, project_id, payload_c,
-                           [{"message_id": message_id, "quote": c.evidence}],
-                           "全人工审核" if review_mode == "manual"
-                           else ("敏感候选" if c.sensitive else "低置信"))
+            reason = ("全人工审核" if review_mode == "manual"
+                      else ("敏感候选" if c.sensitive else "低置信"))
+            rid = review.enqueue(conn, turn_id, project_id, payload_c,
+                                 [{"message_id": message_id, "quote": c.evidence}], reason)
+            receipts.append({**base, "type": "review", "text": c.text + "（待审核）",
+                             "reason": reason, "review_id": rid})
             continue
-        profile.apply_claim(conn, payload_c, source_kind="judge", source_ref=turn_id,
-                            thread_id=thread["id"], message_id=message_id,
-                            project_id=project_id)
+        res = profile.apply_claim(conn, {**payload_c, "evidence": c.evidence},
+                                  source_kind="judge", source_ref=turn_id,
+                                  thread_id=thread["id"], message_id=message_id,
+                                  project_id=project_id)
         applied_profile += 1
+        action = {"created": "created", "superseded": "updated",
+                  "reinforced": "reinforced"}.get(res["action"], "updated")
+        receipts.append({**base, "claim_id": res["claim_id"], "version": res["version"],
+                         "action": action})
     if out.clarifications and clar is None:
         clar = out.clarifications[0].model_dump()
-    commit_result = None
-    if event is not None and (changes or clar):
-        try:
-            commit_result = ms.commit_changes(
-                conn, event["id"], project_id, changes, clarification=clar,
-                reply_text=out.reply_notes)
-        except ServiceError as e:
-            conn.execute("UPDATE turns SET status='failed', updated_at=? WHERE id=?",
-                         (ms.now_ms(), turn_id))
-            bus.publish(key, {"type": "judge_failed", "turn_id": turn_id, "error": e.to_dict()})
-            return
-        if event["reply_to_event_id"] and commit_result["status"] in ("applied", "noop"):
-            ms.resolve_original(conn, event["reply_to_event_id"], event["id"])
-            commit_result["resolved_event_id"] = event["reply_to_event_id"]
-            conn.execute("UPDATE memory_events SET result_json=? WHERE id=?",
-                         (ms.jdumps(commit_result), event["id"]))
-    conn.execute("UPDATE turns SET status='judged', updated_at=? WHERE id=?",
-                 (ms.now_ms(), turn_id))
+    commit_result = ms.commit_changes(
+        conn, event["id"], project_id, changes, clarification=clar,
+        reply_text=out.reply_notes, turn_id=turn_id)
+    for a in commit_result["applied"]:
+        action = "cleared" if a.get("auto_cleared") else \
+            ("created" if a.get("previous_value") is None else "updated")
+        value = a.get("value") or {}
+        if a["kind"] == "task":
+            text = f"任务 · {value.get('title', '')} · {status_zh.get(value.get('status'), value.get('status', ''))}"
+        elif a["kind"] == "focus":
+            text = "优先事项 · " + ("已更新" if value.get("task_id") else "已清空")
+        elif a["kind"] == "decision":
+            text = f"决定 · {value.get('text', '')}"
+        else:
+            text = "周报偏好 · " + "、".join(value.get("sections") or [])
+        receipts.insert(0, {"type": "memory", "kind": a["kind"], "item_id": a["item_id"],
+                            "version": a["version"], "action": action,
+                            "scope": "personal" if a["kind"] == "report_preference"
+                            and a.get("item_key") else "project",
+                            "text": text, "evidence_message_id": message_id})
+    conn.execute("UPDATE turns SET receipts_json=?, updated_at=? WHERE id=?",
+                 (ms.jdumps(receipts), ms.now_ms(), turn_id))
+    saved = ms.jloads(ms.get_event(conn, event["id"])["result_json"]) or {}
+    extraction = {
+        "project_applied": len(commit_result["applied"]),
+        "profile_applied": sum(1 for r in receipts if r["type"] == "profile"
+                               and r.get("action") in ("created", "updated")),
+        "profile_reinforced": sum(1 for r in receipts if r["type"] == "profile"
+                                  and r.get("action") == "reinforced"),
+        "review_queued": sum(1 for r in receipts if r["type"] == "review"),
+        "noop": commit_result["status"] == "noop" and not receipts,
+    }
+    saved["receipts"] = receipts
+    saved["extraction"] = extraction
+    conn.execute("UPDATE memory_events SET result_json=? WHERE id=?",
+                 (ms.jdumps(saved), event["id"]))
     bus.publish(key, {"type": "judged", "turn_id": turn_id,
-                      "applied": len(changes), "profile": applied_profile,
+                      "applied": len(commit_result["applied"]), "profile": applied_profile,
                       "review_pending": review.pending_count(conn),
                       "clarification": bool(clar),
-                      "event_status": commit_result["status"] if commit_result else None})
+                      "event_status": commit_result["status"],
+                      "extraction": extraction, "receipts": receipts})

@@ -1,20 +1,37 @@
-"""本地 HTTP 接口：V1 保留＋V2（turns/judge/审核/画像/providers/计量/设置）。"""
+"""本地 HTTP 接口：V1/V2 保留＋修复文档新增（会话模型、软删除、流式与停止、回执、设置、分析）。"""
 from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
-from . import memory_service as ms
-from . import profile, review
+from . import analysis, memory_service as ms, profile, review
 from .agents import run_chat
 from .errors import ServiceError
 from .schemas import ChatRequest, MemoryPatch, ProjectCreate
 
 router = APIRouter()
+
+SETTINGS_DEFAULTS = {
+    "review_mode": "auto", "extraction_mode": "async", "streaming": "on",
+    "send_key": "enter", "follow_new_replies": True, "restore_last_session": True,
+    "show_usage": True, "nickname": "", "tone": "natural",
+    "verbosity": "adaptive", "auto_learn": True, "use_profile": True,
+}
+ENUMS = {
+    "review_mode": ("auto", "manual"),
+    "extraction_mode": ("async", "sync_fallback"),
+    "streaming": ("on", "off"),
+    "send_key": ("enter", "ctrl_enter"),
+    "tone": ("natural", "relaxed", "professional"),
+    "verbosity": ("adaptive", "concise", "detailed"),
+}
+BOOL_FIELDS = ("follow_new_replies", "restore_last_session", "show_usage",
+               "auto_learn", "use_profile")
 
 
 def _conn(request: Request):
@@ -27,12 +44,34 @@ def _event_public(ev: dict) -> dict:
                                "status", "created_at", "handled_at")}
 
 
+def _thread_public(request: Request, thread: dict) -> dict:
+    eff = request.app.state.registry.effective_for_thread(thread)
+    return {
+        **{k: v for k, v in thread.items() if k != "deleted_at"},
+        "title": thread.get("title") or thread.get("preview") or
+                 f"会话 #{thread['id']}",
+        "model_override": ({"provider_id": thread.get("reply_provider_id"),
+                            "model_id": thread.get("reply_model_id")}
+                           if thread.get("reply_provider_id") else None),
+        "effective_model": eff,
+    }
+
+
+def _turn_public(turn: dict) -> dict:
+    return {"id": turn["id"], "thread_id": turn["thread_id"],
+            "request_id": turn["request_id"], "reply_message_id": turn["reply_message_id"],
+            "event_id": turn["event_id"], "status": turn["status"],
+            "attempt_id": turn.get("attempt_id"), "stop_reason": turn.get("stop_reason"),
+            "receipts": ms.jloads(turn.get("receipts_json")) or [],
+            "usage": None, "created_at": turn["created_at"], "updated_at": turn["updated_at"]}
+
+
 @router.get("/api/health")
 def health():
     return {"ok": True, "app": "ANNIE"}
 
 
-# ---------- 项目与会话 ----------
+# ---------- 项目 ----------
 
 @router.get("/api/projects")
 def get_projects(request: Request):
@@ -44,21 +83,87 @@ def post_project(request: Request, body: ProjectCreate):
     return ms.create_project(_conn(request), body.name, body.root_path)
 
 
+# ---------- 会话 ----------
+
 @router.get("/api/projects/{project_id}/threads")
 def get_threads(request: Request, project_id: int):
-    return {"threads": ms.list_threads(_conn(request), project_id)}
+    conn = _conn(request)
+    rows = ms.list_threads(conn, project_id)
+    return {"threads": [_thread_public(request, t) for t in rows]}
 
 
 @router.post("/api/projects/{project_id}/threads", status_code=201)
-def post_thread(request: Request, project_id: int):
-    return ms.create_thread(_conn(request), project_id)
+def post_thread(request: Request, project_id: int, body: dict | None = None):
+    body = body or {}
+    pid = body.get("reply_provider_id")
+    mid = body.get("reply_model_id")
+    if (pid and not mid) or (mid and not pid):
+        raise ServiceError("validation_error", "会话模型需同时提供 provider_id 与 model_id")
+    if pid:
+        _validate_thread_model(request, pid, mid)
+    thread = ms.create_thread(_conn(request), project_id, pid, mid)
+    return _thread_public(request, thread)
 
 
-# ---------- 聊天（V2 管线） ----------
+def _validate_thread_model(request: Request, provider_id: str, model_id: str) -> None:
+    store = request.app.state.store
+    try:
+        p = store.get(provider_id)
+    except ServiceError:
+        raise ServiceError("invalid_model", f"服务商不存在：{provider_id}", 400)
+    if not p.get("enabled", True):
+        raise ServiceError("invalid_model", "该服务商已禁用", 400)
+    if not p.get("key_enc"):
+        raise ServiceError("invalid_model", "该服务商未配置密钥", 400)
+    from .providers import TEMPLATES
+    known = TEMPLATES.get(p.get("template") or "", {}).get("models", [])
+    if model_id not in [m["id"] for m in p["models"]] and model_id not in known:
+        raise ServiceError("invalid_model", "模型不在该服务商目录中", 400)
+
+
+@router.patch("/api/threads/{thread_id}/model")
+def patch_thread_model(request: Request, thread_id: int, body: dict | None = None):
+    conn = _conn(request)
+    thread = ms.get_thread(conn, thread_id)
+    override = (body or {}).get("model_override")
+    if override is None:
+        thread = ms.set_thread_model(conn, thread_id, None, None)
+    else:
+        pid = override.get("provider_id")
+        mid = override.get("model_id")
+        if not (pid and mid):
+            raise ServiceError("validation_error", "model_override 需要 provider_id 与 model_id")
+        _validate_thread_model(request, pid, mid)
+        thread = ms.set_thread_model(conn, thread_id, pid, mid)
+    return _thread_public(request, thread)
+
+
+@router.patch("/api/threads/{thread_id}")
+def patch_thread(request: Request, thread_id: int, body: dict | None = None):
+    conn = _conn(request)
+    ms.get_thread(conn, thread_id)
+    thread = ms.set_thread_title(conn, thread_id, (body or {}).get("title"))
+    thread = dict(conn.execute(
+        """SELECT t.*, (SELECT content FROM messages m WHERE m.thread_id=t.id
+                        ORDER BY id ASC LIMIT 1) AS preview
+           FROM threads t WHERE t.id=?""", (thread_id,)).fetchone())
+    return _thread_public(request, thread)
+
+
+@router.delete("/api/threads/{thread_id}", status_code=204)
+def delete_thread(request: Request, thread_id: int):
+    conn = _conn(request)
+    ms.get_thread_any(conn, thread_id)
+    ms.delete_thread(conn, thread_id)
+    return JSONResponse(status_code=204, content=None)
+
+
+# ---------- 聊天 ----------
 
 @router.get("/api/threads/{thread_id}/messages")
 def get_messages(request: Request, thread_id: int):
     conn = _conn(request)
+    ms.get_thread(conn, thread_id)  # 已删除会话 404
     messages = ms.list_messages(conn, thread_id)
     events = []
     for ev in ms.list_thread_events(conn, thread_id):
@@ -67,46 +172,219 @@ def get_messages(request: Request, thread_id: int):
         events.append(pub)
     turns = [dict(r) for r in conn.execute(
         "SELECT * FROM turns WHERE thread_id=? ORDER BY id", (thread_id,))]
+    out_turns = []
     for t in turns:
-        t["usage"] = request.app.state.metering.turn_usage(t["id"])
-    return {"thread": ms.get_thread(conn, thread_id),
-            "messages": messages, "events": events, "turns": turns}
+        pub = _turn_public(t)
+        pub["usage"] = request.app.state.metering.turn_usage(t["id"])
+        out_turns.append(pub)
+    return {"thread": _thread_public(request, ms.get_thread(conn, thread_id)),
+            "messages": messages, "events": events, "turns": out_turns,
+            "stats": request.app.state.metering.stats(thread_id)}
+
+
+async def _run_turn(app, thread_id: int, turn_id: int, attempt_id: str):
+    """后台执行一轮：回复（流式可选）→ 落库 → 调度 judge。"""
+    conn = app.state.conn
+    bus = app.state.bus
+    key = f"thread-{thread_id}"
+    turn = conn.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone()
+    if not turn:
+        return
+    ev = ms.get_event(conn, turn["event_id"])
+    thread = dict(conn.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone())
+    recv = {"event": ev, "message_id": ev["source_message_id"]}
+    settings = app.state.store.data
+    streaming = settings.get("streaming", "on") == "on"
+    active = {"attempt_id": attempt_id, "seq": 0, "partial": ""}
+    app.state.active_replies[turn_id] = active
+
+    async def on_delta(delta: str):
+        active["partial"] += delta
+        active["seq"] += 1
+        bus.publish(key, {"type": "delta", "turn_id": turn_id,
+                          "attempt_id": attempt_id, "seq": active["seq"],
+                          "text": delta})
+
+    try:
+        client = app.state.registry.client_for_thread(thread)
+        out = await run_chat(app.state.chat_graph, thread, recv, turn_id,
+                             reply_client=client,
+                             on_delta=on_delta if streaming else None,
+                             meta={"role": "reply", "turn_id": turn_id,
+                                   "thread_id": thread_id})
+    except asyncio.CancelledError:
+        _persist_stopped(conn, turn_id, thread_id, active.get("partial", ""))
+        bus.publish(key, {"type": "stopped", "turn_id": turn_id,
+                          "attempt_id": attempt_id})
+        raise
+    except Exception as exc:  # 任何未预期错误都收敛轮次，避免永远停在 judging
+        ms.fail_chat_turn(conn, turn_id, exc if isinstance(exc, ServiceError)
+                          else ServiceError("internal_error", str(exc)))
+        bus.publish(key, {"type": "reply_failed", "turn_id": turn_id,
+                          "error": {"code": "internal_error", "message": str(exc)}})
+        return
+    finally:
+        app.state.active_replies.pop(turn_id, None)
+
+    if out.get("error"):
+        err = out["error"]
+        exc = ServiceError(err.get("code", "invalid_output"),
+                           err.get("message", "回复失败"),
+                           retryable=bool(err.get("retryable", True)))
+        ms.fail_chat_turn(conn, turn_id, exc)
+        bus.publish(key, {"type": "reply_failed", "turn_id": turn_id,
+                          "error": err})
+        return
+    amid = out.get("assistant_message_id")
+    bus.publish(key, {"type": "replied", "turn_id": turn_id, "message_id": amid})
+    if not settings.get("auto_learn", True):
+        _finalize_auto_learn_off(conn, turn_id, ev)
+        bus.publish(key, {"type": "judged", "turn_id": turn_id, "applied": 0,
+                          "review_pending": review.pending_count(conn),
+                          "auto_learn_disabled": True})
+        return
+    res = app.state.scheduler(turn_id)
+    if hasattr(res, "__await__"):
+        await res
+
+
+def _persist_stopped(conn, turn_id: int, thread_id: int, partial: str) -> None:
+    now = ms.now_ms()
+    with ms.transaction(conn):
+        turn = conn.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone()
+        if not turn or turn["reply_message_id"]:
+            return
+        text = partial or "（已停止生成）"
+        am = ms.add_message(conn, thread_id, "assistant", text)
+        conn.execute("UPDATE turns SET reply_message_id=?, updated_at=? WHERE id=?",
+                     (am["id"], now, turn_id))
+
+
+def _finalize_auto_learn_off(conn, turn_id: int, ev: dict) -> None:
+    result = ms.jloads(ev["result_json"]) or {}
+    result.update({"status": "noop", "applied": [], "noop": [],
+                   "clarification": None, "auto_learn_disabled": True,
+                   "receipts": [{"type": "noop", "reason": "auto_learn_disabled",
+                                 "text": "已关闭自动学习"}]})
+    conn.execute("UPDATE memory_events SET status='noop', result_json=?, handled_at=? "
+                 "WHERE id=?", (ms.jdumps(result), ms.now_ms(), ev["id"]))
+    conn.execute("UPDATE turns SET status='judged', receipts_json=?, updated_at=? "
+                 "WHERE id=?", (ms.jdumps(result["receipts"]), ms.now_ms(), turn_id))
 
 
 @router.post("/api/threads/{thread_id}/messages")
 async def post_message(request: Request, thread_id: int, body: ChatRequest):
     app = request.app
     conn = app.state.conn
-    thread = ms.get_thread(conn, thread_id)
+    thread = ms.get_thread(conn, thread_id)  # 已删除 404
+    try:
+        app.state.registry.client_for_thread(thread)
+    except ServiceError as e:
+        if e.code == "model_invalid":
+            raise
+        raise
     recv = ms.receive_chat(conn, thread_id, body.content, body.request_id,
                            body.reply_to_event_id)
     ev = recv["event"]
-    turn_row = conn.execute("SELECT * FROM turns WHERE request_id=?",
+    existing = conn.execute("SELECT * FROM turns WHERE request_id=?",
                             (body.request_id,)).fetchone()
-    if recv["replayed"] and ev["status"] != "pending" and turn_row:
-        am = ms.get_message(conn, turn_row["reply_message_id"]) \
-            if turn_row["reply_message_id"] else None
+    if recv["replayed"] and ev["status"] != "pending" and existing:
+        am = ms.get_message(conn, existing["reply_message_id"]) \
+            if existing["reply_message_id"] else None
         return {"replayed": True, "event": _event_public(ev),
-                "result": {"status": turn_row["status"],
+                "result": {"status": existing["status"],
                            "reply_text": am["content"] if am else None},
-                "assistant_message": am, "turn_id": turn_row["id"],
-                "usage": app.state.metering.turn_usage(turn_row["id"])}
-    if turn_row:
-        turn_id = turn_row["id"]
+                "assistant_message": am, "turn_id": existing["id"],
+                "usage": app.state.metering.turn_usage(existing["id"])}
+    if existing:
+        turn_id = existing["id"]
+        if existing["reply_message_id"] and not existing["stop_reason"]:
+            am = ms.get_message(conn, existing["reply_message_id"])
+            return {"replayed": True, "event": _event_public(ev),
+                    "result": {"status": existing["status"],
+                               "reply_text": am["content"]},
+                    "assistant_message": am, "turn_id": turn_id,
+                    "usage": app.state.metering.turn_usage(turn_id)}
+        attempt_id = existing["attempt_id"] or str(uuid.uuid4())
+        conn.execute(
+            """UPDATE turns SET attempt_id=?, status='judging', stop_reason=NULL,
+                   updated_at=? WHERE id=?""",
+            (attempt_id, ms.now_ms(), turn_id))
     else:
+        attempt_id = str(uuid.uuid4())
         cur = conn.execute(
-            """INSERT INTO turns(thread_id, request_id, event_id, status, created_at, updated_at)
-               VALUES(?,?,?,?,?,?)""",
-            (thread_id, body.request_id, ev["id"], "judging", ms.now_ms(), ms.now_ms()))
+            """INSERT INTO turns(thread_id, request_id, event_id, status, attempt_id,
+                   created_at, updated_at) VALUES(?,?,?,?,?,?,?)""",
+            (thread_id, body.request_id, ev["id"], "judging", attempt_id,
+             ms.now_ms(), ms.now_ms()))
         turn_id = cur.lastrowid
-    out = await run_chat(conn, app.state.chat_graph, thread, recv, turn_id, app.state.scheduler)
-    app.state.bus.publish(f"thread-{thread_id}",
-                          {"type": "replied", "turn_id": turn_id,
-                           "message_id": out["assistant_message"]["id"]
-                           if out["assistant_message"] else None})
-    return {"replayed": recv["replayed"], "event": _event_public(out["event"]),
-            "result": out["result"], "assistant_message": out["assistant_message"],
-            "turn_id": turn_id, "usage": app.state.metering.turn_usage(turn_id)}
+    in_flight = app.state.turn_tasks.get(turn_id)
+    if in_flight is not None and not in_flight.done():
+        task = in_flight  # 同 request_id 并发提交：只允许一个执行者
+    else:
+        task = asyncio.create_task(_run_turn(app, thread_id, turn_id, attempt_id))
+        app.state.turn_tasks[turn_id] = task
+        task.add_done_callback(lambda _t: app.state.turn_tasks.pop(turn_id, None))
+        app.state.active_replies.setdefault(turn_id, {"attempt_id": attempt_id,
+                                                      "seq": 0, "partial": ""})
+    if app.state.store.data.get("streaming", "on") != "on":
+        await task
+        am = ms.get_message(conn, conn.execute(
+            "SELECT reply_message_id FROM turns WHERE id=?", (turn_id,)).fetchone()[
+            "reply_message_id"]) if conn.execute(
+            "SELECT reply_message_id FROM turns WHERE id=?", (turn_id,)).fetchone()[
+            "reply_message_id"] else None
+        turn_row = conn.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone()
+        result = {"status": turn_row["status"],
+                  "reply_text": am["content"] if am else None}
+        if turn_row["status"] == "failed":
+            ev_row = ms.get_event(conn, ev["id"])
+            res = ms.jloads(ev_row["result_json"]) or {}
+            if res.get("last_error"):
+                result["last_error"] = res["last_error"]
+        return {"replayed": recv["replayed"], "event": _event_public(ms.get_event(conn, ev["id"])),
+                "result": result, "assistant_message": am, "turn_id": turn_id,
+                "attempt_id": attempt_id,
+                "usage": app.state.metering.turn_usage(turn_id)}
+    return {"replayed": recv["replayed"], "streaming": True,
+            "event": _event_public(ev), "turn_id": turn_id,
+            "attempt_id": attempt_id,
+            "assistant_message": None,
+            "result": {"status": "judging"}}
+
+
+@router.post("/api/threads/{thread_id}/turns/{turn_id}/stop")
+async def stop_turn(request: Request, thread_id: int, turn_id: int,
+                    body: dict | None = None):
+    app = request.app
+    conn = app.state.conn
+    ms.get_thread(conn, thread_id)
+    turn = conn.execute("SELECT * FROM turns WHERE id=? AND thread_id=?",
+                        (turn_id, thread_id)).fetchone()
+    if not turn:
+        raise ServiceError("not_found", "轮次不存在", 404)
+    attempt = (body or {}).get("attempt_id") or turn["attempt_id"]
+    if turn["reply_message_id"]:
+        raise ServiceError("invalid_state", "回复已完成，无法停止", 409)
+    if turn["stop_reason"] == "stopped":
+        return {"status": "stopped", "turn_id": turn_id}
+    if attempt and turn["attempt_id"] and attempt != turn["attempt_id"]:
+        raise ServiceError("attempt_mismatch", "执行尝试已变化，请刷新后重试", 409)
+    with ms.transaction(conn):
+        cur = conn.execute(
+            """UPDATE turns SET stop_reason='stopped', status='failed', updated_at=?
+               WHERE id=? AND reply_message_id IS NULL
+               AND (stop_reason IS NULL OR stop_reason='')""",
+            (ms.now_ms(), turn_id))
+    if not cur.rowcount:
+        raise ServiceError("invalid_state", "轮次状态已变化，无法停止", 409)
+    task = app.state.turn_tasks.get(turn_id)
+    if task and not task.done():
+        task.cancel()
+    # 任务可能尚未开始执行（取消即结束），此时由这里保存片段；重复调用幂等
+    _persist_stopped(conn, turn_id, thread_id,
+                     app.state.active_replies.get(turn_id, {}).get("partial", ""))
+    return {"status": "stopped", "turn_id": turn_id}
 
 
 @router.post("/api/events/{event_id}/retry-extraction")
@@ -118,8 +396,8 @@ async def retry_extraction(request: Request, event_id: int):
         raise ServiceError("not_found", "该事件没有轮次记录", 404)
     if row["status"] not in ("failed", "replied"):
         raise ServiceError("invalid_state", f"轮次状态 {row['status']} 不可重试提取", 409)
-    conn.execute("UPDATE turns SET status='judging', updated_at=? WHERE id=?",
-                 (ms.now_ms(), row["id"]))
+    conn.execute("UPDATE turns SET status='judging', stop_reason=NULL, updated_at=? "
+                 "WHERE id=?", (ms.now_ms(), row["id"]))
     res = app.state.scheduler(row["id"])
     if hasattr(res, "__await__"):
         await res
@@ -135,11 +413,15 @@ async def thread_events(request: Request, thread_id: int):
     async def gen():
         q = app.state.bus.subscribe(key)
         try:
+            conn = app.state.conn
+            active = app.state.active_replies.get(
+                _latest_active_turn(conn, thread_id))
             snap = {"type": "snapshot",
-                    "review_pending": review.pending_count(app.state.conn),
-                    "turns": [dict(r) for r in app.state.conn.execute(
-                        "SELECT id, status FROM turns WHERE thread_id=? ORDER BY id DESC LIMIT 5",
-                        (thread_id,))]}
+                    "review_pending": review.pending_count(conn),
+                    "active": active,
+                    "turns": [dict(r) for r in conn.execute(
+                        "SELECT id, status, attempt_id, reply_message_id FROM turns "
+                        "WHERE thread_id=? ORDER BY id DESC LIMIT 5", (thread_id,))]}
             yield {"event": "snapshot", "data": json.dumps(snap, ensure_ascii=False)}
             while True:
                 try:
@@ -155,7 +437,14 @@ async def thread_events(request: Request, thread_id: int):
     return EventSourceResponse(gen())
 
 
-# ---------- 记忆查询与来源 ----------
+def _latest_active_turn(conn, thread_id: int) -> int:
+    row = conn.execute(
+        "SELECT id FROM turns WHERE thread_id=? AND status='judging' "
+        "ORDER BY id DESC LIMIT 1", (thread_id,)).fetchone()
+    return row["id"] if row else -1
+
+
+# ---------- 记忆（项目记忆） ----------
 
 @router.get("/api/projects/{project_id}/memories")
 def get_memories(request: Request, project_id: int, at: int | None = None,
@@ -181,7 +470,7 @@ def patch_memory(request: Request, item_id: int, body: MemoryPatch):
                           archive=body.archive)
 
 
-# ---------- 审核 ----------
+# ---------- 审核 / 画像 ----------
 
 @router.get("/api/review")
 def get_review(request: Request, status: str = "pending"):
@@ -197,10 +486,10 @@ def decide_review(request: Request, review_id: int, body: dict):
     request.app.state.bus.publish("global",
                                   {"type": "review",
                                    "pending": review.pending_count(_conn(request))})
+    request.app.state.bus.publish(f"thread-{res.get('thread_id', 0)}",
+                                  {"type": "review", "review_id": review_id})
     return res
 
-
-# ---------- 画像 ----------
 
 @router.get("/api/profile")
 def get_profile(request: Request, project_id: int | None = None,
@@ -227,6 +516,40 @@ def patch_profile(request: Request, claim_id: int, body: dict):
                          aliases=body.get("aliases"), archive=bool(body.get("archive")))
 
 
+# ---------- 记忆学习 / 重新分析 ----------
+
+@router.get("/api/memory/analysis")
+def get_analysis(request: Request, project_id: int | None = None, scope: str = "project"):
+    return analysis.latest_job(_conn(request), project_id, scope)
+
+
+@router.post("/api/memory/analysis", status_code=202)
+async def start_analysis(request: Request, body: dict | None = None):
+    body = body or {}
+    scope = body.get("scope", "project")
+    project_id = body.get("project_id")
+    if scope not in ("project", "all"):
+        raise ServiceError("validation_error", "scope 需为 project 或 all")
+    if scope == "project" and not project_id:
+        raise ServiceError("validation_error", "项目范围分析需要 project_id")
+    job = analysis.create_job(_conn(request), scope, project_id)
+    task = asyncio.create_task(analysis.run_job(request.app, job["id"]))
+    request.app.state.analysis_tasks[job["id"]] = task
+    task.add_done_callback(lambda _t: request.app.state.analysis_tasks.pop(job["id"], None))
+    return job
+
+
+@router.post("/api/memory/analysis/{job_id}/retry", status_code=202)
+async def retry_analysis(request: Request, job_id: int):
+    job = analysis.get_job(_conn(request), job_id)
+    if job["status"] == "running":
+        raise ServiceError("invalid_state", "分析任务正在运行", 409)
+    task = asyncio.create_task(analysis.run_job(request.app, job_id))
+    request.app.state.analysis_tasks[job_id] = task
+    task.add_done_callback(lambda _t: request.app.state.analysis_tasks.pop(job_id, None))
+    return analysis.get_job(_conn(request), job_id)
+
+
 # ---------- Providers / 模型 ----------
 
 @router.get("/api/providers")
@@ -243,7 +566,7 @@ def post_provider(request: Request, body: dict):
 
 
 @router.put("/api/providers/{provider_id}")
-def put_provider(request: Request, provider_id: int | str, body: dict):
+def put_provider(request: Request, provider_id: str, body: dict):
     body = {**body, "id": provider_id}
     return request.app.state.store.upsert(body)
 
@@ -311,6 +634,7 @@ def usage_calls(request: Request, thread_id: int | None = None,
 
 @router.get("/api/threads/{thread_id}/stats")
 def thread_stats(request: Request, thread_id: int):
+    ms.get_thread(_conn(request), thread_id)
     return request.app.state.metering.stats(thread_id)
 
 
@@ -325,20 +649,32 @@ def set_prices(request: Request, body: dict):
 @router.get("/api/settings")
 def get_settings(request: Request):
     d = request.app.state.store.data
-    return {"review_mode": d.get("review_mode", "auto"),
-            "extraction_mode": d.get("extraction_mode", "async")}
+    out = {k: d.get(k, v) for k, v in SETTINGS_DEFAULTS.items()}
+    out["data_dir"] = str(request.app.state.data_dir)
+    out["exports_dir"] = str(request.app.state.exports_dir)
+    out["version"] = "0.2.0"
+    return out
 
 
 @router.put("/api/settings")
 def put_settings(request: Request, body: dict):
     d = request.app.state.store.data
-    if body.get("review_mode") in ("auto", "manual"):
-        d["review_mode"] = body["review_mode"]
-    if body.get("extraction_mode") in ("async", "sync_fallback"):
-        d["extraction_mode"] = body["extraction_mode"]
+    for key, allowed in ENUMS.items():
+        if key in body:
+            if body[key] not in allowed:
+                raise ServiceError("validation_error", f"{key} 取值不合法")
+            d[key] = body[key]
+    for key in BOOL_FIELDS:
+        if key in body:
+            d[key] = bool(body[key])
+    if "nickname" in body:
+        d["nickname"] = str(body["nickname"] or "").strip()[:40]
     request.app.state.store._save()
-    return {"review_mode": d.get("review_mode", "auto"),
-            "extraction_mode": d.get("extraction_mode", "async")}
+    out = {k: d.get(k, v) for k, v in SETTINGS_DEFAULTS.items()}
+    out["data_dir"] = str(request.app.state.data_dir)
+    out["exports_dir"] = str(request.app.state.exports_dir)
+    out["version"] = "0.2.0"
+    return out
 
 
 @router.get("/api/model/status")
@@ -349,10 +685,32 @@ def model_status(request: Request):
 @router.post("/api/model/check")
 async def model_check(request: Request, body: dict | None = None):
     body = body or {}
+    role = body.get("role") or "reply"
     if body.get("provider_id"):
         client = request.app.state.registry.client_for_provider(
             body["provider_id"], body.get("model_id") or
             request.app.state.store.get(body["provider_id"])["models"][0]["id"])
     else:
-        client = request.app.state.registry.client_for("reply")
-    return await client.check()
+        client = request.app.state.registry.client_for(role)
+    if role in ("extract", "judge"):
+        from .judge import JUDGE_SYSTEM
+        from .schemas import JudgeOutput
+        sample = json.dumps({"user_message": "自检样本：我习惯用表格看对比",
+                             "current_memories": [], "profile_injected": []},
+                            ensure_ascii=False)
+        try:
+            raw = await client.complete_json(JUDGE_SYSTEM, sample,
+                                             task_id="selfcheck:extract")
+            JudgeOutput.model_validate(raw)
+            return {"ok": True, "role": "extract", "model": client.config.model,
+                    "structure_ok": True}
+        except ServiceError as e:
+            return {"ok": False, "role": "extract", "model": client.config.model,
+                    "structure_ok": False, "error": {"code": e.code, "message": e.message}}
+        except Exception as e:
+            return {"ok": False, "role": "extract", "model": client.config.model,
+                    "structure_ok": False,
+                    "error": {"code": "invalid_output", "message": str(e)}}
+    result = await client.check()
+    result["role"] = "reply"
+    return result

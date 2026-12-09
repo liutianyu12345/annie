@@ -127,19 +127,34 @@ def get_project(conn, project_id: int) -> dict:
     return dict(row)
 
 
-def create_thread(conn, project_id: int) -> dict:
+def create_thread(conn, project_id: int, reply_provider_id: str | None = None,
+                  reply_model_id: str | None = None) -> dict:
     get_project(conn, project_id)
     cur = conn.execute(
-        "INSERT INTO threads(project_id, created_at) VALUES(?,?)", (project_id, now_ms())
-    )
+        """INSERT INTO threads(project_id, created_at, reply_provider_id, reply_model_id)
+           VALUES(?,?,?,?)""",
+        (project_id, now_ms(), reply_provider_id, reply_model_id))
     return dict(conn.execute("SELECT * FROM threads WHERE id=?", (cur.lastrowid,)).fetchone())
 
 
-def get_thread(conn, thread_id: int) -> dict:
+def _thread_row(conn, thread_id: int) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone()
     if not row:
         raise ServiceError("not_found", "会话不存在", 404)
+    return row
+
+
+def get_thread(conn, thread_id: int) -> dict:
+    row = _thread_row(conn, thread_id)
+    if row["deleted_at"]:
+        raise ServiceError("not_found", "会话已删除", 404, deleted=True)
     return dict(row)
+
+
+def get_thread_any(conn, thread_id: int) -> dict:
+    """包含已删除会话的原始行（历史来源展示用）。"""
+    row = _thread_row(conn, thread_id)
+    return {**dict(row), "deleted": bool(row["deleted_at"])}
 
 
 def list_threads(conn, project_id: int) -> list[dict]:
@@ -147,10 +162,43 @@ def list_threads(conn, project_id: int) -> list[dict]:
     rows = conn.execute(
         """SELECT t.*, (SELECT MAX(created_at) FROM messages m WHERE m.thread_id=t.id) AS last_message_at,
                   (SELECT content FROM messages m WHERE m.thread_id=t.id ORDER BY id ASC LIMIT 1) AS preview
-           FROM threads t WHERE t.project_id=? ORDER BY t.id DESC""",
+           FROM threads t WHERE t.project_id=? AND t.deleted_at IS NULL ORDER BY t.id DESC""",
         (project_id,),
     )
     return [dict(r) for r in rows]
+
+
+def set_thread_title(conn, thread_id: int, title: str | None) -> dict:
+    get_thread(conn, thread_id)
+    with transaction(conn):
+        conn.execute("UPDATE threads SET title=? WHERE id=?",
+                     ((title or "").strip()[:120] or None, thread_id))
+    return dict(conn.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone())
+
+
+def set_thread_model(conn, thread_id: int, provider_id: str | None,
+                     model_id: str | None) -> dict:
+    get_thread(conn, thread_id)
+    with transaction(conn):
+        conn.execute(
+            "UPDATE threads SET reply_provider_id=?, reply_model_id=? WHERE id=?",
+            (provider_id, model_id, thread_id))
+    return dict(conn.execute("SELECT * FROM threads WHERE id=?", (thread_id,)).fetchone())
+
+
+def delete_thread(conn, thread_id: int) -> None:
+    row = _thread_row(conn, thread_id)
+    if row["deleted_at"]:
+        return  # 重复删除幂等
+    active = conn.execute(
+        """SELECT COUNT(*) c FROM turns WHERE thread_id=? AND status='judging'
+           AND (stop_reason IS NULL OR stop_reason='')""",
+        (thread_id,)).fetchone()["c"]
+    if active:
+        raise ServiceError("thread_busy", "会话有正在进行的回复或提取，请完成后再删除", 409,
+                           active_turns=active)
+    with transaction(conn):
+        conn.execute("UPDATE threads SET deleted_at=? WHERE id=?", (now_ms(), thread_id))
 
 
 def add_message(conn, thread_id: int, role: str, content: str) -> dict:
@@ -174,9 +222,19 @@ def get_message(conn, message_id: int) -> dict:
     return dict(row)
 
 
+def find_assistant_reply(conn, thread_id: int, message_id: int | None) -> dict | None:
+    if message_id is None:
+        return None
+    row = conn.execute(
+        "SELECT * FROM messages WHERE id=? AND thread_id=? AND role='assistant'",
+        (message_id, thread_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 def get_message_source(conn, message_id: int) -> dict:
     m = get_message(conn, message_id)
-    t = get_thread(conn, m["thread_id"])
+    t = get_thread_any(conn, m["thread_id"])
     p = get_project(conn, t["project_id"])
     events = [dict(r) for r in conn.execute(
         "SELECT * FROM memory_events WHERE source_message_id=?", (message_id,))]
@@ -401,6 +459,35 @@ def _check_focus_target(conn, project_id: int | None, task_id: int | None) -> No
 
 # ---------- 事务提交 ----------
 
+def _pending_commit(conn, event_id, project_id, turn_id):
+    ev = get_event(conn, event_id)
+    if ev["status"] != "pending":
+        raise ServiceError("invalid_state", f"事件状态 {ev['status']} 不可提交", 409)
+    turn = None
+    if turn_id is not None:
+        turn = conn.execute(
+            """SELECT t.* FROM turns t JOIN messages u ON u.id=? AND u.thread_id=t.thread_id
+               WHERE t.id=? AND t.event_id=? AND t.request_id=? AND t.status='judging'
+                 AND u.role='user'""",
+            (ev["source_message_id"], turn_id, event_id, ev["request_id"]),
+        ).fetchone()
+        if (turn is None or ev["source"] != "chat" or ev["project_id"] != project_id
+                or not find_assistant_reply(conn, turn["thread_id"], turn["reply_message_id"])):
+            raise ServiceError("invalid_state", "轮次与待提交的聊天事件不匹配", 409)
+    return ev, turn
+
+
+def _finish_event(conn, ev, turn, result, now):
+    conn.execute(
+        "UPDATE memory_events SET status=?, result_json=?, handled_at=? WHERE id=?",
+        (result["status"], jdumps(result), now, ev["id"]),
+    )
+    if turn is not None:
+        conn.execute("UPDATE turns SET status='judged', updated_at=? WHERE id=?",
+                     (now, turn["id"]))
+    return result
+
+
 def _resolve_target(conn, project_id: int | None, ch: dict, now: int) -> sqlite3.Row:
     scope = ch.get("scope", "project")
     if scope == "personal":
@@ -443,7 +530,7 @@ def _resolve_target(conn, project_id: int | None, ch: dict, now: int) -> sqlite3
 def commit_changes(conn, event_id: int, project_id: int | None, changes: list[dict],
                    expected_versions: dict[int, int] | None = None,
                    reply_text: str = "", clarification: dict | None = None,
-                   resolve_event_id: int | None = None) -> dict:
+                   resolve_event_id: int | None = None, *, turn_id: int | None = None) -> dict:
     """在写事务内提交一批变更。
 
     changes 元素：{item_id?, kind?, item_key?, scope?, value?, archive?, evidence?}
@@ -454,9 +541,7 @@ def commit_changes(conn, event_id: int, project_id: int | None, changes: list[di
     noop: list[dict] = []
     try:
         with transaction(conn):
-            ev = get_event(conn, event_id)
-            if ev["status"] != "pending":
-                raise ServiceError("invalid_state", f"事件状态 {ev['status']} 不可提交", 409)
+            ev, turn = _pending_commit(conn, event_id, project_id, turn_id)
             explicit_focus = False
             task_status_changes: dict[int, str] = {}
             for ch in changes:
@@ -553,13 +638,13 @@ def commit_changes(conn, event_id: int, project_id: int | None, changes: list[di
                 status = "noop"
             result = {"status": status, "applied": applied, "noop": noop,
                       "clarification": clarification, "reply_text": reply_text}
-            conn.execute(
-                "UPDATE memory_events SET status=?, result_json=?, handled_at=? WHERE id=?",
-                (status, jdumps(result), now, event_id),
-            )
+            if turn is not None:
+                result["assistant_message_id"] = turn["reply_message_id"]
+                resolve_event_id = (ev["reply_to_event_id"]
+                                    if not clarification and (applied or noop) else None)
             if resolve_event_id:
                 orig = get_event(conn, resolve_event_id)
-                if orig["status"] == "needs_clarification":
+                if orig["status"] == "needs_clarification" and orig["project_id"] == project_id:
                     ores = jloads(orig["result_json"]) or {}
                     ores["resolved_by_event_id"] = event_id
                     conn.execute(
@@ -567,7 +652,7 @@ def commit_changes(conn, event_id: int, project_id: int | None, changes: list[di
                         (jdumps(ores), now, resolve_event_id),
                     )
                     result["resolved_event_id"] = resolve_event_id
-            return result
+            return _finish_event(conn, ev, turn, result, now)
     except _Conflict as c:
         result = {
             "status": "conflict", "applied": [], "noop": [], "clarification": None,
@@ -575,36 +660,93 @@ def commit_changes(conn, event_id: int, project_id: int | None, changes: list[di
             "reply_text": "这条记忆已更新，请查看最新内容后重新提交。",
         }
         with transaction(conn):
-            conn.execute(
-                "UPDATE memory_events SET status='conflict', result_json=?, handled_at=? WHERE id=?",
-                (jdumps(result), now_ms(), event_id),
-            )
-        return result
+            ev, turn = _pending_commit(conn, event_id, project_id, turn_id)
+            if turn is not None:
+                result["assistant_message_id"] = turn["reply_message_id"]
+            return _finish_event(conn, ev, turn, result, now_ms())
 
 
-def resolve_original(conn, orig_event_id: int, reply_event_id: int) -> dict:
-    """补答成功处理后，将原澄清事件标记 resolved。"""
-    with transaction(conn):
-        orig = get_event(conn, orig_event_id)
-        if orig["status"] == "needs_clarification":
-            ores = jloads(orig["result_json"]) or {}
-            ores["resolved_by_event_id"] = reply_event_id
-            conn.execute(
-                "UPDATE memory_events SET status='resolved', result_json=?, handled_at=? WHERE id=?",
-                (jdumps(ores), now_ms(), orig_event_id),
-            )
-    return get_event(conn, orig_event_id)
+_CHAT_ERROR_MESSAGES = {
+    "auth_error": "模型服务拒绝了认证或访问请求，请检查密钥与模型权限。",
+    "config_missing": "模型配置还未就绪，请检查服务设置。",
+    "crypto_error": "无法读取模型凭据，请在服务设置里更新密钥。",
+    "interrupted": "应用中断，请重试。",
+    "invalid_focus_target": "提取的优先事项已不可用，请查看项目任务。",
+    "invalid_state": "聊天事件状态已变化，请刷新后重试。",
+    "model_unavailable": "模型服务不可用，请检查模型配置与连接。",
+    "not_found": "处理本轮所需的记录已不存在，请刷新后重试。",
+    "rate_limited": "模型服务限流，请稍后重试。",
+    "scope_error": "提取的记忆超出当前作用范围。",
+    "timeout": "模型服务响应超时，请稍后重试。",
+    "validation_error": "提取的记忆字段无法校验，请重试。",
+}
 
 
-def mark_event_failed(conn, event_id: int, error: dict) -> dict:
-    """模型调用失败：事件保留 pending，记录最近错误供界面展示与重试。"""
-    ev = get_event(conn, event_id)
-    result = jloads(ev["result_json"]) or {}
+def _write_turn_failure(conn, turn, result_json, has_reply, exc):
+    code = exc.code if isinstance(exc, ServiceError) else "invalid_output"
+    if code not in _CHAT_ERROR_MESSAGES:
+        code = "invalid_output"
+    fallback = "记忆提取结果无法处理，请重试。" if has_reply else "模型未能生成回复，请重试。"
+    retryable = code in ("invalid_output", "interrupted", "rate_limited", "timeout", "model_unavailable")
+    if isinstance(exc, ServiceError):
+        retryable = bool(exc.payload.get("retryable", retryable))
+    error = {"stage": "extraction" if has_reply else "reply", "code": code,
+             "message": _CHAT_ERROR_MESSAGES.get(code, fallback), "retryable": retryable}
+    result = jloads(result_json) or {}
     result["last_error"] = error
+    conn.execute("UPDATE memory_events SET result_json=? WHERE id=? AND status='pending'",
+                 (jdumps(result), turn["event_id"]))
+    conn.execute("UPDATE turns SET status='failed', updated_at=? WHERE id=?",
+                 (now_ms(), turn["id"]))
+    return error
+
+
+def fail_chat_turn(conn, turn_id: int, exc: BaseException) -> dict | None:
+    """事务内记录失败阶段。用已持久化的回复确定可重试的操作。"""
     with transaction(conn):
-        conn.execute("UPDATE memory_events SET result_json=? WHERE id=?",
-                     (jdumps(result), event_id))
-    return get_event(conn, event_id)
+        turn = conn.execute(
+            """SELECT t.*, e.result_json FROM turns t JOIN memory_events e ON e.id=t.event_id
+               AND e.request_id=t.request_id AND e.source='chat'
+               WHERE t.id=? AND t.status IN ('judging', 'replied') AND e.status='pending'""",
+            (turn_id,),
+        ).fetchone()
+        if not turn:
+            return None
+        am = find_assistant_reply(conn, turn["thread_id"], turn["reply_message_id"])
+        return _write_turn_failure(conn, turn, turn["result_json"], am is not None, exc)
+
+
+def recover_chat_turns(conn) -> None:
+    """修复旧提取回执，并恢复上次退出时仍在处理的轮次。"""
+    with transaction(conn):
+        rows = conn.execute(
+            """SELECT t.*, e.status AS event_status, e.result_json,
+                      a.id AS assistant_id, a.content AS reply_text
+               FROM turns t
+               JOIN threads th ON th.id=t.thread_id
+               JOIN memory_events e ON e.id=t.event_id AND e.request_id=t.request_id
+                   AND e.source='chat' AND e.project_id=th.project_id
+               JOIN messages u ON u.id=e.source_message_id AND u.thread_id=t.thread_id AND u.role='user'
+               LEFT JOIN messages a ON a.id=t.reply_message_id AND a.thread_id=t.thread_id AND a.role='assistant'
+               WHERE t.status IN ('replied', 'judging')
+                  OR (a.id IS NOT NULL AND t.status='judged' AND e.status='pending')
+                  OR (a.id IS NOT NULL AND t.status='failed' AND e.status<>'pending')""",
+        ).fetchall()
+        for turn in rows:
+            if turn["event_status"] != "pending":
+                if turn["assistant_id"] is not None:
+                    conn.execute("UPDATE turns SET status='judged' WHERE id=?", (turn["id"],))
+            elif turn["status"] == "judged":
+                result = {"status": "noop", "applied": [], "noop": [], "clarification": None,
+                          "reply_text": turn["reply_text"], "assistant_message_id": turn["assistant_id"]}
+                conn.execute(
+                    """UPDATE memory_events SET status='noop', result_json=?,
+                           handled_at=COALESCE(handled_at, ?) WHERE id=? AND status='pending'""",
+                    (jdumps(result), turn["updated_at"], turn["event_id"]),
+                )
+            else:
+                _write_turn_failure(conn, turn, turn["result_json"], turn["assistant_id"] is not None,
+                                    ServiceError("interrupted", ""))
 
 
 # ---------- 手动编辑 / 归档 ----------

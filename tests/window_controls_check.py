@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / "desktop"
 ELECTRON = DESKTOP / "node_modules" / "electron" / "dist" / "electron.exe"
 ASSETS = ROOT / "docs" / "assets"
-TITLE = "Continuum · 项目记忆与协作 Agent"
+TITLE = "安妮 ANNIE"
 
 user32 = ctypes.windll.user32
 # 声明 Per-Monitor DPI 感知，避免坐标虚拟化导致 SendInput/GetWindowRect 失配

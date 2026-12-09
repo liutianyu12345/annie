@@ -18,6 +18,7 @@
 
 - pytest 覆盖关系图/手动关联、周报编辑删除、思考参数映射、缓存用量规范化与提示前缀（当前原文仅一次）。
 - GUI 回归新增 R15（关系图与手动关联、统一模型/思考展示、项目折叠、运行重命名/编辑/删除）。
+- **真实缓存小样本**：DeepSeek `deepseek-flash`，约 2.4k 稳定前缀、2 轮预热 + 5 轮计分，输入 Token 命中率 **92.13%**（hit 2304 / miss 约 200 每轮）；未达 95% 目标。官方 20 轮×3 组正式压测与更长稳定前缀仍需在有配额环境执行。
 - **演示视频**：[无声演示（含中文字幕）](docs/assets/annie-demo-0.2.6.mp4)，字幕文件 [annie-demo-0.2.6.srt](docs/assets/annie-demo-0.2.6.srt)；录制使用隔离数据目录与模拟模型。
 - **分发**：安装包通过 [GitHub Release v0.2.6](https://github.com/liutianyu12345/annie/releases/tag/v0.2.6) 附件分发（`ANNIE-Setup-0.2.6.exe`，118.2 MiB；SHA-256 `bf7b249f6ed3f396169268a5ee91373603a017c3123c471bf4f0809ed7e0d54e`）。
 

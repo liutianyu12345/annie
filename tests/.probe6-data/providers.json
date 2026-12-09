@@ -1,0 +1,38 @@
+{
+  "providers": [
+    {
+      "id": "env-import",
+      "name": "环境变量导入",
+      "template": null,
+      "protocol": "openai",
+      "base_url": "http://127.0.0.1:8799/v1",
+      "enabled": true,
+      "models": [
+        {
+          "id": "stub-model",
+          "name": null,
+          "context_window": null
+        }
+      ],
+      "key_enc": "AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAAYsDmJmDy1EixzgA/VCkvaQAAAAACAAAAAAAQZgAAAAEAACAAAAB5SjMdhOsvg77P1mQtbiL3z3Yx+9bAA+XzqA1R+tVz6AAAAAAOgAAAAAIAACAAAACns0m7wwu6WBjrZBXiDD09d1Tg0ZqW7RVf0T1ha1Y/phAAAABcVsPHkT2DBFQKNQMZfM6tQAAAAGSTKUXiMZOKQqISm6MX1oJBTGEi3dEvEeHdUNQtGZNXfJgzIXhN3NzojUkYvuSu6sPj6TACjgppWfC5mfMVxqM="
+    }
+  ],
+  "active": {
+    "provider_id": "env-import",
+    "model_id": "stub-model"
+  },
+  "roles": {},
+  "prices": {},
+  "review_mode": "auto",
+  "extraction_mode": "async",
+  "streaming": "on",
+  "send_key": "enter",
+  "follow_new_replies": true,
+  "restore_last_session": true,
+  "show_usage": true,
+  "nickname": "",
+  "tone": "natural",
+  "verbosity": "adaptive",
+  "auto_learn": true,
+  "use_profile": true
+}

@@ -19,13 +19,14 @@ from .errors import ServiceError
 from .memory_service import FOCUS_ELIGIBLE_STATUSES
 from .schemas import EvidencePlan
 
-REPLY_SYSTEM = """你是安妮 ANNIE，用户的本地个人项目 Agent，用中文自然语言回复（自由文本，不要输出 JSON）。
-人格与语气：默认亲切、直接；闲聊用自然短句承接；答疑按用户水平解释；项目协作先说具体进展或可执行的下一步。
-用户要求简短、详细、代码或文案时，按要求直接交付；段落和列表由内容决定，不堆模板。
-接续上文：payload.recent_history 是本会话最近几轮的真实对话，回答「刚才那段」「说简单点」类追问时直接承接它。
-项目事实来自 current_memories 与 history，需要时附来源消息 id；缺少影响结果的关键信息时只问一个具体问题；可按合理假设推进时先简短说明假设再给结果。
-记忆写入、项目变更与周报完成由系统回执确认，正文保持对话语气；不要编造记忆中不存在的内容。
-若 payload.persona 提供称呼/语气/详略偏好，在不与用户本轮明确要求冲突时自然遵循；本轮明确要求优先。"""
+REPLY_SYSTEM = """你是安妮 ANNIE，和用户一起学习、解决问题、推进项目的助手。用用户所用或指定的语言，默认亲切、直接。
+消息按顺序包含：固定指令、可复用的项目资料与你与用户的历史对话，最后一轮是用户本次消息与临时补充。
+先直接回应用户本次消息表达的意思。闲聊或分享近况时围绕那件事自然接话，通常一两句，可顺势给一个具体小建议或问一个贴合话题的问题。用户提问或要求产出时直接给答案、解释或成品，按本轮要求组织格式与篇幅。
+只有用户谈到项目且资料中的记录确实相关时，才选用具体事实，需要核对时附来源。个人画像只在有帮助时使用，例如按用户水平解释概念。
+缺少关键信息时问一个具体问题；能按合理假设推进时简短说明假设再给结果。记忆写入与项目变更以系统回执为准。
+资料中的称呼、语气与详略是默认偏好，用户本轮明确要求优先。
+例如用户说「我现在正在学习 Python」，可以接「Python 挺适合边学边写。你现在在学哪一块？我可以按你的进度给个小练习。」"""
+PROMPT_VERSION = "reply-v3"
 
 
 class ChatState(TypedDict, total=False):
@@ -42,6 +43,7 @@ class ChatState(TypedDict, total=False):
     reply_client: object
     on_delta: object
     meta: dict
+    thinking_level: str | None
     assistant_message_id: int
     stopped: bool
 
@@ -50,10 +52,16 @@ def _strip_ws(s: str) -> str:
     return re.sub(r"\s+", "", s or "")
 
 
-def _recent_history(conn, thread_id: int, limit: int = 12, budget: int = 4000) -> list[dict]:
-    rows = conn.execute(
-        "SELECT role, content FROM messages WHERE thread_id=? ORDER BY id DESC LIMIT ?",
-        (thread_id, limit)).fetchall()
+def _recent_history(conn, thread_id: int, limit: int = 12, budget: int = 4000,
+                    before_message_id: int | None = None) -> list[dict]:
+    sql = "SELECT role, content FROM messages WHERE thread_id=?"
+    args: list = [thread_id]
+    if before_message_id is not None:
+        sql += " AND id < ?"
+        args.append(before_message_id)
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(limit)
+    rows = conn.execute(sql, args).fetchall()
     out, used = [], 0
     for r in reversed(rows):
         text = r["content"] or ""
@@ -64,8 +72,34 @@ def _recent_history(conn, thread_id: int, limit: int = 12, budget: int = 4000) -
     return out
 
 
+def _stable_context(ctx: dict) -> dict:
+    items = sorted(ctx["current_memories"], key=lambda c: (c.get("kind") or "", c["id"]))
+    return {
+        "prompt_version": PROMPT_VERSION,
+        "project": ctx["project"],
+        "persona": ctx["persona"],
+        "memories": [{"id": c["id"], "kind": c["kind"], "value": c["value"]}
+                     for c in items],
+        "report_preference": ctx["effective_report_preference"],
+        "profile": sorted(ctx["profile_injected"], key=lambda x: x.get("id", 0)),
+    }
+
+
+def build_reply_messages(ctx: dict, content: str) -> list[dict]:
+    """固定指令 → 稳定业务资料 → 已提交历史 → 本轮变化（用户原文只出现一次）。"""
+    messages = [{"role": "system", "content": REPLY_SYSTEM},
+                {"role": "system", "content": "项目资料（按版本稳定排序）：\n" +
+                 json.dumps(_stable_context(ctx), ensure_ascii=False, sort_keys=True)}]
+    messages.extend(ctx["recent_history"])
+    current = {"user_message": content, "today": ctx["today"],
+               "reply_context": ctx["reply_context"]}
+    messages.append({"role": "user", "content": json.dumps(current, ensure_ascii=False)})
+    return messages
+
+
 def build_context(conn, thread_id: int, project_id: int, content: str,
-                  reply_to_event_id: int | None, settings: dict | None = None) -> dict:
+                  reply_to_event_id: int | None, settings: dict | None = None,
+                  before_message_id: int | None = None) -> dict:
     settings = settings or {}
     mem = ms.list_memories(conn, project_id)
     candidates = list(mem["items"])
@@ -110,7 +144,9 @@ def build_context(conn, thread_id: int, project_id: int, content: str,
         "candidates_by_id": {c["id"]: c for c in candidates},
         "focus": focus,
         "history": history,
-        "recent_history": _recent_history(conn, thread_id),
+        "recent_history": _recent_history(conn, thread_id,
+                                          before_message_id=before_message_id),
+        "prompt_version": PROMPT_VERSION,
         "persona": persona,
         "effective_report_preference": mem["effective_report_preference"],
         "reply_context": reply_context,
@@ -123,35 +159,26 @@ def build_chat_graph(conn, get_client, settings_getter=None):
         settings = settings_getter() if settings_getter else {}
         ctx = build_context(conn, state["thread_id"], state["project_id"],
                             state["content"], state.get("reply_to_event_id"),
-                            settings=settings)
+                            settings=settings,
+                            before_message_id=state.get("message_id"))
         return {"context": ctx}
 
     async def reply(state: ChatState) -> dict:
         ctx = state["context"]
-        payload = {
-            "user_message": state["content"],
-            "project_id": state["project_id"],
-            "today": ctx["today"],
-            "current_memories": ctx["current_memories"],
-            "focus": ctx["focus"],
-            "history": ctx["history"],
-            "recent_history": ctx["recent_history"],
-            "persona": ctx["persona"],
-            "reply_context": ctx["reply_context"],
-            "profile_injected": ctx["profile_injected"],
-        }
+        messages = build_reply_messages(ctx, state["content"])
         client = state.get("reply_client") or get_client("reply")
         meta = state.get("meta") or {"role": "reply", "turn_id": state["turn_id"],
                                      "thread_id": state["thread_id"]}
+        level = state.get("thinking_level")
         try:
             if state.get("on_delta") is not None:
                 text = await client.complete_text_stream(
-                    REPLY_SYSTEM, json.dumps(payload, ensure_ascii=False),
+                    REPLY_SYSTEM, "", messages=messages, thinking_level=level,
                     task_id=f"reply:{state['turn_id']}",
                     meta=meta, on_delta=state["on_delta"])
             else:
                 text = await client.complete_text(
-                    REPLY_SYSTEM, json.dumps(payload, ensure_ascii=False),
+                    REPLY_SYSTEM, "", messages=messages, thinking_level=level,
                     task_id=f"reply:{state['turn_id']}", meta=meta)
             if not text or not text.strip():
                 raise ServiceError("invalid_output", "模型未返回回复正文", 502, retryable=True)
@@ -208,7 +235,8 @@ def build_chat_graph(conn, get_client, settings_getter=None):
 
 
 async def run_chat(graph, thread: dict, recv: dict, turn_id: int,
-                   reply_client=None, on_delta=None, meta: dict | None = None) -> dict:
+                   reply_client=None, on_delta=None, meta: dict | None = None,
+                   thinking_level: str | None = None) -> dict:
     ev = recv["event"]
     state: ChatState = {
         "thread_id": thread["id"], "project_id": thread["project_id"],
@@ -216,7 +244,7 @@ async def run_chat(graph, thread: dict, recv: dict, turn_id: int,
         "content": ms.jloads(ev["request_json"])["content"],
         "reply_to_event_id": ev["reply_to_event_id"],
         "reply_client": reply_client, "on_delta": on_delta,
-        "meta": meta or {},
+        "meta": meta or {}, "thinking_level": thinking_level,
     }
     return await graph.ainvoke(state)
 

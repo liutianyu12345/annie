@@ -21,6 +21,7 @@ class ChatRequest(BaseModel):
     request_id: str = Field(min_length=1)
     content: str = Field(min_length=1)
     reply_to_event_id: int | None = None
+    thinking_level: str | None = Field(default=None, pattern="^(off|low|high|max)$")
 
 
 class MemoryPatch(BaseModel):

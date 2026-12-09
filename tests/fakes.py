@@ -23,9 +23,10 @@ class FakeModelClient:
         self.responses.append(response)
 
     async def complete_json(self, system: str, user: str, *, task_id=None, max_tokens=2000,
-                            meta=None):
+                            meta=None, messages=None, thinking_level=None):
         self.calls.append({"system": system, "user": user, "task_id": task_id,
-                           "kind": "json", "meta": meta})
+                           "kind": "json", "meta": meta, "messages": messages,
+                           "thinking_level": thinking_level})
         if not self.responses:
             raise AssertionError("FakeModelClient 没有更多脚本化响应")
         r = self.responses.pop(0)
@@ -40,10 +41,11 @@ class FakeModelClient:
         return r
 
     async def complete_text(self, system: str, user: str, *, task_id=None, max_tokens=2000,
-                            meta=None):
+                            meta=None, messages=None, thinking_level=None):
         """V2 回复路径：队列头为 str 时消费，否则返回默认回复（不消费 judge 脚本）。"""
         self.calls.append({"system": system, "user": user, "task_id": task_id,
-                           "kind": "text", "meta": meta})
+                           "kind": "text", "meta": meta, "messages": messages,
+                           "thinking_level": thinking_level})
         if self.responses and isinstance(self.responses[0], str):
             return self.responses.pop(0)
         if self.responses and isinstance(self.responses[0], Exception):
@@ -51,8 +53,12 @@ class FakeModelClient:
         return "收到。"
 
     async def complete_text_stream(self, system: str, user: str, *, task_id=None,
-                                   max_tokens=2000, meta=None, on_delta=None):
+                                   max_tokens=2000, meta=None, on_delta=None,
+                                   messages=None, thinking_level=None):
         """测试用流式：队列头为 str 时整段回调，否则默认回复。"""
+        self.calls.append({"system": system, "user": user, "task_id": task_id,
+                           "kind": "stream", "meta": meta, "messages": messages,
+                           "thinking_level": thinking_level})
         if self.responses and isinstance(self.responses[0], str):
             text = self.responses.pop(0)
         elif self.responses and isinstance(self.responses[0], Exception):

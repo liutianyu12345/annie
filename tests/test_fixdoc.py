@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from backend import analysis
+from backend import memory_service as ms
 from backend.errors import ServiceError
 from backend.main import create_app
 from fakes import FakeModelClient
@@ -62,32 +63,43 @@ def provider(c, pid="p1"):
 
 # ---------- 会话模型 ----------
 
-def test_thread_model_override_and_inherit(env):
+def test_thread_model_compat_and_unified(env):
     app, fake, root = env
     c, p, t = setup(env)
     provider(c)
     tid = t["id"]
+    # 全局当前模型
+    run(c.put("/api/models/active", json={"provider_id": "p1", "model_id": "m2"}))
+    # 会话级覆盖仍可保存（旧配置兼容），但执行与生效模型统一为全局
     r = run(c.patch(f"/api/threads/{tid}/model",
-                    json={"model_override": {"provider_id": "p1", "model_id": "m2"}}))
+                    json={"model_override": {"provider_id": "p1", "model_id": "m1"}}))
     assert r.status_code == 200
     body = r.json()
-    assert body["model_override"] == {"provider_id": "p1", "model_id": "m2"}
-    assert body["effective_model"]["source"] == "thread"
+    assert body["model_override"] == {"provider_id": "p1", "model_id": "m1"}
+    assert body["effective_model"]["source"] == "active"
+    assert body["effective_model"]["model_id"] == "m2"
     threads = run(c.get(f"/api/projects/{p['id']}/threads")).json()["threads"]
     assert threads[0]["effective_model"]["model_id"] == "m2"
-    # 继承默认
+    # 清除兼容覆盖
     r2 = run(c.patch(f"/api/threads/{tid}/model", json={"model_override": None}))
     assert r2.json()["model_override"] is None
-    assert r2.json()["effective_model"]["source"] in ("role", "env", "thread")
     # 无效模型拒绝
     bad = run(c.patch(f"/api/threads/{tid}/model",
                       json={"model_override": {"provider_id": "p1", "model_id": "nope"}}))
     assert bad.status_code == 400
     assert bad.json()["error"]["code"] == "invalid_model"
-    # 新建会话时携带选择
-    t2 = run(c.post(f"/api/projects/{p['id']}/threads",
-                    json={"reply_provider_id": "p1", "reply_model_id": "m1"})).json()
-    assert t2["model_override"]["model_id"] == "m1"
+    # 思考档位：deepseek 模板支持四档，非法档位拒绝
+    run(c.post("/api/providers", json={
+        "id": "ds", "name": "DeepSeek", "template": "deepseek",
+        "base_url": "https://api.deepseek.com/v1", "api_key": "sk-test-1234567890abcd",
+        "models": [{"id": "deepseek-flash"}]}))
+    run(c.put("/api/models/active", json={"provider_id": "ds", "model_id": "deepseek-flash"}))
+    ok = run(c.post(f"/api/threads/{tid}/messages",
+                    json={"request_id": rid(), "content": "你好", "thinking_level": "high"}))
+    assert ok.status_code == 200
+    badlevel = run(c.post(f"/api/threads/{tid}/messages",
+                          json={"request_id": rid(), "content": "你好", "thinking_level": "maxx"}))
+    assert badlevel.status_code == 422
 
 
 def test_thread_delete_soft_and_busy(env):
@@ -128,7 +140,7 @@ def test_thread_delete_soft_and_busy(env):
 
 def hanging_stream_factory():
     async def hanging_stream(system, user, *, task_id=None, max_tokens=2000, meta=None,
-                             on_delta=None):
+                             on_delta=None, **kwargs):
         if on_delta:
             await on_delta("片段一")
         await asyncio.sleep(30)
@@ -265,7 +277,7 @@ def test_streaming_post_returns_turn_and_completes(env):
     app.state.store.data["streaming"] = "on"
 
     async def slow_stream(system, user, *, task_id=None, max_tokens=2000, meta=None,
-                          on_delta=None):
+                          on_delta=None, **kwargs):
         if on_delta:
             await on_delta("第一段。")
             await asyncio.sleep(0.05)
@@ -324,7 +336,7 @@ def test_stop_generation_and_retry(env):
         request_id = d["turns"][-1]["request_id"]
 
         async def fast_stream(system, user, *, task_id=None, max_tokens=2000, meta=None,
-                              on_delta=None):
+                              on_delta=None, **kwargs):
             if on_delta:
                 await on_delta("完整回复")
             return "完整回复"
@@ -410,6 +422,105 @@ def test_project_delete_soft_and_restore(env):
     assert again.status_code == 201
     assert again.json()["id"] == p["id"]
     assert run(c.get(f"/api/projects/{p['id']}/memories")).status_code == 200
+
+
+# ---------- 记忆关系图 / 手动关联 ----------
+
+def test_memory_graph_and_manual_relations(env):
+    app, fake, root = env
+    c, p, t = setup(env)
+    conn = app.state.conn
+    recv = ms_receive(conn, t["id"], "登录完成，先做导出，决定用 CSV")
+    res = ms.commit_changes(conn, recv["event"]["id"], p["id"], [
+        {"kind": "task", "item_key": "login",
+         "value": {"title": "登录", "status": "done"}},
+        {"kind": "task", "item_key": "export",
+         "value": {"title": "导出", "status": "doing"}},
+        {"kind": "focus", "value": {"task_key": "export"}},
+        {"kind": "decision", "item_key": "format",
+         "value": {"text": "导出使用 CSV"}},
+    ])
+    assert res["status"] == "applied"
+    ids = {a["item_key"]: a["item_id"] for a in res["applied"]}
+    g = run(c.get(f"/api/memory/graph?scope=project&project_id={p['id']}")).json()
+    node_ids = {n["id"] for n in g["nodes"]}
+    assert f"memory:{ids['login']}" in node_ids
+    assert any(e["type"] == "focus" and e["system"] for e in g["edges"])
+    # 手动关联：任务↔决定，重复与反向提交返回同一关系
+    body = {"scope": "project", "project_id": p["id"],
+            "left": {"type": "memory", "id": ids["export"]},
+            "right": {"type": "memory", "id": ids["format"]}, "note": "导出格式依据"}
+    rel = run(c.post("/api/memory/relations", json=body))
+    assert rel.status_code == 201
+    rid = rel.json()["id"]
+    dup = run(c.post("/api/memory/relations", json={
+        **body, "left": body["right"], "right": body["left"]}))
+    assert dup.json()["id"] == rid
+    g2 = run(c.get(f"/api/memory/graph?scope=project&project_id={p['id']}")).json()
+    manual = [e for e in g2["edges"] if e["type"] == "manual"]
+    assert manual and manual[0]["label"] == "导出格式依据"
+    assert run(c.delete(f"/api/memory/relations/{rid}")).status_code == 204
+    assert run(c.delete(f"/api/memory/relations/{rid}")).status_code == 204
+    # 个人画像图
+    run(c.post("/api/profile", json={"dimension": "habit", "text": "习惯用表格看对比"}))
+    pg = run(c.get("/api/memory/graph?scope=personal")).json()
+    assert any(n["type"] == "profile" and n["scope"] == "personal" for n in pg["nodes"])
+    # 跨范围关联拒绝
+    bad = run(c.post("/api/memory/relations", json={
+        "scope": "personal", "left": {"type": "memory", "id": ids["login"]},
+        "right": {"type": "profile", "id": 1}}))
+    assert bad.status_code in (400, 404)
+
+
+# ---------- 周报运行编辑 / 删除 ----------
+
+def test_report_run_edit_and_delete(env, tmp_path):
+    app, fake, root = env
+    c, p, t = setup(env)
+    conn = app.state.conn
+    report = tmp_path / "r.md"
+    report.write_text("# 原报告\n\n- 完成登录（来源：ev1）", encoding="utf-8")
+    cur = conn.execute(
+        """INSERT INTO report_runs(request_id, project_id, start_date, end_date, status,
+               steps_json, source_refs_json, result_path, created_at, updated_at)
+           VALUES('edit-1', ?, '2026-12-01', '2026-12-08', 'succeeded', '[]', '[]', ?, 1, 1)""",
+        (p["id"], str(report)))
+    run_id = cur.lastrowid
+    r = run(c.patch(f"/api/runs/{run_id}", json={"title": "第 49 周周报"}))
+    assert r.status_code == 200 and r.json()["title"] == "第 49 周周报"
+    edited = run(c.patch(f"/api/runs/{run_id}/file",
+                         json={"markdown": "# 新报告\n\n- 完成导出（来源：ev2）"}))
+    assert edited.status_code == 200
+    assert "新报告" in report.read_text(encoding="utf-8")
+    assert run(c.delete(f"/api/runs/{run_id}")).status_code == 204
+    assert run(c.get(f"/api/runs/{run_id}")).status_code == 404
+    assert not report.exists()
+
+
+# ---------- 提示前缀与思考档位 ----------
+
+def test_prompt_prefix_keeps_single_current_message(env):
+    app, fake, root = env
+    c, p, t = setup(env)
+    fake.push({"updates": []})
+    send(c, t["id"], "第一问：项目进度如何")
+    call = [x for x in fake.calls if x["kind"] in ("text", "stream")][-1]
+    msgs = call["messages"]
+    assert msgs and msgs[0]["role"] == "system"
+    assert msgs[1]["role"] == "system" and "prompt_version" in msgs[1]["content"]
+    users = [m for m in msgs if m["role"] == "user"]
+    assert len(users) == 1
+    assert users[0]["content"].count("第一问") == 1
+    assert "项目资料" in msgs[1]["content"]
+    fake.push({"updates": []})
+    send(c, t["id"], "第二问：下一步")
+    call2 = [x for x in fake.calls if x["kind"] in ("text", "stream")][-1]
+    users2 = [m for m in call2["messages"] if m["role"] == "user"]
+    assert len(users2) == 2
+    assert "第一问" in users2[0]["content"]
+    assert "第二问" in users2[1]["content"]
+    # 已提交历史包含上一轮助手回复，且当前用户原文只出现一次
+    assert any(m["role"] == "assistant" for m in call2["messages"])
 
 
 # ---------- 周报并发读取与终态 ----------

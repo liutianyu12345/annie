@@ -148,3 +148,45 @@ def test_check_success_and_failure_sanitized():
     result2 = run(ModelClient(CFG, client=stub2).check())
     assert result2["ok"] is False and result2["error"]["code"] == "auth_error"
     assert "sk-test-secret" not in str(result2)
+
+
+def _usage_obj(**kw):
+    return SimpleNamespace(usage=SimpleNamespace(**kw))
+
+
+def test_usage_normalization_deepseek_cache_fields():
+    u = ModelClient._usage(_usage_obj(
+        prompt_tokens=100, completion_tokens=20, total_tokens=120,
+        prompt_cache_hit_tokens=95, prompt_cache_miss_tokens=5,
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=12)))
+    assert u["cache_status"] == "reported"
+    assert u["prompt_cache_hit_tokens"] == 95
+    assert u["prompt_cache_miss_tokens"] == 5
+    assert u["reasoning_tokens"] == 12
+    zero = ModelClient._usage(_usage_obj(
+        prompt_tokens=100, completion_tokens=1, total_tokens=101,
+        prompt_cache_hit_tokens=0, prompt_cache_miss_tokens=100))
+    assert zero["cache_status"] == "zero" and zero["prompt_cache_hit_tokens"] == 0
+    unknown = ModelClient._usage(_usage_obj(
+        prompt_tokens=100, completion_tokens=1, total_tokens=101))
+    assert unknown["cache_status"] == "unknown" and unknown["prompt_cache_hit_tokens"] is None
+    mismatch = ModelClient._usage(_usage_obj(
+        prompt_tokens=100, completion_tokens=1, total_tokens=101,
+        prompt_cache_hit_tokens=10, prompt_cache_miss_tokens=10))
+    assert mismatch["cache_status"] == "mismatch"
+    cached = ModelClient._usage(_usage_obj(
+        prompt_tokens=100, completion_tokens=1, total_tokens=101,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=40)))
+    assert cached["cache_status"] == "reported" and cached["prompt_cache_hit_tokens"] == 40
+    assert cached["prompt_cache_miss_tokens"] == 60
+
+
+def test_thinking_parameter_mapping():
+    off = ModelClient._thinking_kwargs("deepseek", "off")
+    assert off == {"extra_body": {"thinking": {"type": "disabled"}}}
+    high = ModelClient._thinking_kwargs("deepseek", "high")
+    assert high["extra_body"]["thinking"]["type"] == "enabled"
+    assert high["extra_body"]["reasoning_effort"] == "high"
+    assert ModelClient._thinking_kwargs("deepseek", None) == {}
+    assert ModelClient._thinking_kwargs("openai", "high") == {}
+    assert ModelClient._thinking_kwargs("deepseek", "max")["extra_body"]["reasoning_effort"] == "max"

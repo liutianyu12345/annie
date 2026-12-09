@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS report_runs (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id       TEXT NOT NULL UNIQUE,
     project_id       INTEGER NOT NULL REFERENCES projects(id),
+    title            TEXT,
     start_date       TEXT NOT NULL,
     end_date         TEXT NOT NULL,
     status           TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
@@ -89,6 +90,24 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (thread_id);
 CREATE INDEX IF NOT EXISTS idx_memory_items_project ON memory_items (project_id);
 CREATE INDEX IF NOT EXISTS idx_versions_item ON memory_versions (item_id, version);
 CREATE INDEX IF NOT EXISTS idx_events_project ON memory_events (project_id);
+
+CREATE TABLE IF NOT EXISTS memory_relations (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope      TEXT NOT NULL CHECK (scope IN ('project', 'personal')),
+    project_id INTEGER,
+    left_type  TEXT NOT NULL,
+    left_id    INTEGER NOT NULL,
+    right_type TEXT NOT NULL,
+    right_id   INTEGER NOT NULL,
+    note       TEXT,
+    request_id TEXT,
+    created_at INTEGER NOT NULL,
+    removed_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS memory_relation_unique
+    ON memory_relations (scope, IFNULL(project_id, -1), left_type, left_id,
+                         right_type, right_id)
+    WHERE removed_at IS NULL;
 """
 
 # V2 增量表（turns / 审核 / 画像 / 计量），见 docs/V2记忆模型计量升级实施文档.md
@@ -105,6 +124,7 @@ CREATE TABLE IF NOT EXISTS turns (
     reply_message_id INTEGER,
     event_id         INTEGER REFERENCES memory_events(id),
     status           TEXT NOT NULL CHECK (status IN ('replied', 'judging', 'judged', 'failed')),
+    thinking_level   TEXT,
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL
 );
@@ -184,6 +204,11 @@ CREATE TABLE IF NOT EXISTS model_calls (
     total_tokens      INTEGER NOT NULL DEFAULT 0,
     cached_tokens     INTEGER,
     cache_write_tokens INTEGER,
+    prompt_cache_hit_tokens  INTEGER,
+    prompt_cache_miss_tokens INTEGER,
+    reasoning_tokens  INTEGER,
+    cache_status      TEXT,
+    thinking_level    TEXT,
     seconds           REAL NOT NULL DEFAULT 0,
     usage_reported    INTEGER NOT NULL DEFAULT 0,
     error_code        TEXT,
@@ -293,7 +318,16 @@ def init_db(db_path: str | Path) -> None:
             "attempt_id": "TEXT",
             "stop_reason": "TEXT",
             "receipts_json": "TEXT",
+            "thinking_level": "TEXT",
         })
+        _ensure_columns(conn, "model_calls", {
+            "prompt_cache_hit_tokens": "INTEGER",
+            "prompt_cache_miss_tokens": "INTEGER",
+            "reasoning_tokens": "INTEGER",
+            "cache_status": "TEXT",
+            "thinking_level": "TEXT",
+        })
+        _ensure_columns(conn, "report_runs", {"title": "TEXT"})
         # 分析标记按 (message_id, scope) 复合主键；旧表单主键需要重建
         pk_cols = [r[1] for r in conn.execute("PRAGMA table_info(memory_analysis_marks)")
                    if r[5]]

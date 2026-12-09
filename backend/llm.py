@@ -76,12 +76,14 @@ def parse_json_content(content: str) -> dict:
 
 class ModelClient:
     def __init__(self, config: ModelConfig, max_retries: int = 2,
-                 timeout: float = 60.0, client=None, metering=None, provider_id=None):
+                 timeout: float = 60.0, client=None, metering=None, provider_id=None,
+                 protocol: str | None = None):
         self.config = config
         self.max_retries = max_retries
         self.timeout = timeout
         self.metering = metering
         self.provider_id = provider_id
+        self.protocol = protocol
         self._client = client
         if self._client is None and config.ready:
             self._client = AsyncOpenAI(
@@ -96,24 +98,59 @@ class ModelClient:
                              provider_id=self.provider_id or meta.get("provider_id"),
                              model=self.config.model, usage=usage, seconds=seconds,
                              turn_id=meta.get("turn_id"), thread_id=meta.get("thread_id"),
-                             run_id=meta.get("run_id"), error_code=error_code)
+                             run_id=meta.get("run_id"), error_code=error_code,
+                             thinking_level=meta.get("thinking_level"))
 
     @staticmethod
     def _usage(resp):
         u = getattr(resp, "usage", None)
         if u is None:
             return None
-        cached = None
+        prompt = getattr(u, "prompt_tokens", 0) or 0
+        output = getattr(u, "completion_tokens", 0) or 0
+        total = getattr(u, "total_tokens", 0) or 0
+        hit = getattr(u, "prompt_cache_hit_tokens", None)
+        miss = getattr(u, "prompt_cache_miss_tokens", None)
         det = getattr(u, "prompt_tokens_details", None)
-        if det is not None:
-            cached = getattr(det, "cached_tokens", None)
-        return {"input_tokens": getattr(u, "prompt_tokens", 0) or 0,
-                "output_tokens": getattr(u, "completion_tokens", 0) or 0,
-                "total_tokens": getattr(u, "total_tokens", 0) or 0,
-                "cached_tokens": cached}
+        cached = getattr(det, "cached_tokens", None) if det is not None else None
+        reasoning = None
+        cdet = getattr(u, "completion_tokens_details", None)
+        if cdet is not None:
+            reasoning = getattr(cdet, "reasoning_tokens", None)
+        if hit is None and miss is None and cached is None:
+            status, hit_tokens, miss_tokens = "unknown", None, None
+        else:
+            hit_tokens = hit if hit is not None else (cached if cached is not None else 0)
+            miss_tokens = miss if miss is not None else max(0, prompt - (hit_tokens or 0))
+            if hit is not None and miss is not None and prompt and hit + miss != prompt:
+                status = "mismatch"
+            elif hit_tokens == 0 and prompt:
+                status = "zero"
+            else:
+                status = "reported"
+            hit_tokens = min(hit_tokens, prompt) if prompt else hit_tokens
+        return {"input_tokens": prompt, "output_tokens": output,
+                "total_tokens": total,
+                "cached_tokens": hit_tokens if status in ("reported", "zero") else None,
+                "prompt_cache_hit_tokens": hit_tokens,
+                "prompt_cache_miss_tokens": miss_tokens,
+                "reasoning_tokens": reasoning,
+                "cache_status": status}
+
+    @staticmethod
+    def _thinking_kwargs(protocol: str | None, level: str | None) -> dict:
+        if not protocol or protocol != "deepseek" or not level:
+            return {}
+        if level == "off":
+            return {"extra_body": {"thinking": {"type": "disabled"}}}
+        if level in ("low", "high", "max"):
+            return {"extra_body": {"thinking": {"type": "enabled"},
+                                   "reasoning_effort": level}}
+        return {}
 
     async def _call(self, messages: list[dict], *, max_tokens: int = 2000,
-                    json_mode: bool = False, stream: bool = False):
+                    json_mode: bool = False, stream: bool = False,
+                    thinking_level: str | None = None):
         kwargs = dict(model=self.config.model, messages=messages,
                       temperature=0, max_tokens=max_tokens)
         if json_mode:
@@ -121,20 +158,25 @@ class ModelClient:
         if stream:
             kwargs["stream"] = True
             kwargs["stream_options"] = {"include_usage": True}
+        kwargs.update(self._thinking_kwargs(self.protocol, thinking_level))
         return await self._client.chat.completions.create(**kwargs)
 
     async def complete_json(self, system: str, user: str, *,
                             task_id: str | None = None, max_tokens: int = 2000,
-                            meta: dict | None = None) -> dict:
+                            meta: dict | None = None, messages: list[dict] | None = None,
+                            thinking_level: str | None = None) -> dict:
         if not self.config.ready or self._client is None:
             raise ServiceError("config_missing", "模型配置还未就绪，请补齐 API 地址、API Key 和模型标识后重启后端。", 503)
-        messages = [{"role": "system", "content": system},
-                    {"role": "user", "content": user}]
+        messages = messages or [{"role": "system", "content": system},
+                                {"role": "user", "content": user}]
+        if meta is not None and thinking_level:
+            meta = {**meta, "thinking_level": thinking_level}
         last: ServiceError | None = None
         for attempt in range(self.max_retries + 1):
             start = time.monotonic()
             try:
-                resp = await self._call(messages, max_tokens=max_tokens, json_mode=True)
+                resp = await self._call(messages, max_tokens=max_tokens, json_mode=True,
+                                        thinking_level=thinking_level)
                 data = parse_json_content(resp.choices[0].message.content or "")
                 self._record(meta, self._usage(resp), time.monotonic() - start)
                 logger.info("model ok task=%s attempt=%d ms=%d",
@@ -156,17 +198,21 @@ class ModelClient:
 
     async def complete_text(self, system: str, user: str, *,
                             task_id: str | None = None, max_tokens: int = 2000,
-                            meta: dict | None = None) -> str:
+                            meta: dict | None = None, messages: list[dict] | None = None,
+                            thinking_level: str | None = None) -> str:
         """自由文本回复（V2 回复路径，不强制 JSON）。"""
         if not self.config.ready or self._client is None:
             raise ServiceError("config_missing", "模型配置还未就绪，请在设置中配置服务商。", 503)
-        messages = [{"role": "system", "content": system},
-                    {"role": "user", "content": user}]
+        messages = messages or [{"role": "system", "content": system},
+                                {"role": "user", "content": user}]
+        if meta is not None and thinking_level:
+            meta = {**meta, "thinking_level": thinking_level}
         last: ServiceError | None = None
         for attempt in range(self.max_retries + 1):
             start = time.monotonic()
             try:
-                resp = await self._call(messages, max_tokens=max_tokens, json_mode=False)
+                resp = await self._call(messages, max_tokens=max_tokens, json_mode=False,
+                                        thinking_level=thinking_level)
                 text = resp.choices[0].message.content or ""
                 self._record(meta, self._usage(resp), time.monotonic() - start)
                 return text
@@ -182,18 +228,22 @@ class ModelClient:
 
     async def complete_text_stream(self, system: str, user: str, *,
                                    task_id: str | None = None, max_tokens: int = 2000,
-                                   meta: dict | None = None, on_delta=None) -> str:
+                                   meta: dict | None = None, on_delta=None,
+                                   messages: list[dict] | None = None,
+                                   thinking_level: str | None = None) -> str:
         """流式回复：逐段回调 on_delta；服务商拒绝流式时退回整段生成。"""
         if not self.config.ready or self._client is None:
             raise ServiceError("config_missing", "模型配置还未就绪，请在设置中配置服务商。", 503)
-        messages = [{"role": "system", "content": system},
-                    {"role": "user", "content": user}]
+        messages = messages or [{"role": "system", "content": system},
+                                {"role": "user", "content": user}]
+        if meta is not None and thinking_level:
+            meta = {**meta, "thinking_level": thinking_level}
         start = time.monotonic()
         parts: list[str] = []
         usage = None
         try:
             stream = await self._call(messages, max_tokens=max_tokens, json_mode=False,
-                                      stream=True)
+                                      stream=True, thinking_level=thinking_level)
             async for chunk in stream:
                 if getattr(chunk, "usage", None):
                     usage = self._usage(chunk)
@@ -219,7 +269,9 @@ class ModelClient:
                 # 服务商明确拒绝流式 → 同轮退回整段生成
                 logger.info("stream rejected, fallback to full text: %s", err.code)
                 return await self.complete_text(system, user, task_id=task_id,
-                                               max_tokens=max_tokens, meta=meta)
+                                               max_tokens=max_tokens, meta=meta,
+                                               messages=messages,
+                                               thinking_level=thinking_level)
             self._record(meta, usage, time.monotonic() - start, error_code=err.code)
             if parts:
                 raise ServiceError("stream_interrupted",

@@ -96,7 +96,7 @@ STEPS = [
         (async () => {
           """ + FIND_SESSION + """
           document.querySelector('[data-action="clarify-option"][data-label="CSV 导出"]').click();
-          await new Promise(r => setTimeout(r, 3000));
+          await new Promise(r => setTimeout(r, 6000));
           const mem = await (await fetch(base + `/api/projects/${target.proj.id}/memories`)).json();
           const focus = mem.items.find(i => i.kind === 'focus');
           const csv = mem.items.find(i => i.item_key === 'csv-export');
@@ -126,6 +126,8 @@ STEPS = [
     """, lambda r: r["drawerFocus"]),
     ("R5-memory-view", "memory", """
         (async () => {
+          document.querySelector('[data-action="mem-view"][data-view="list"]').click();
+          await new Promise(r => setTimeout(r, 400));
           const rows = document.querySelectorAll('[data-action="mem-edit"]').length;
           document.querySelector('[data-action="mem-history"]').click();
           await new Promise(r => setTimeout(r, 400));
@@ -317,6 +319,7 @@ STEPS = [
           send('待审演示 ' + Date.now());
           await waitFor(async () => (await get('/api/review?status=pending')).pending > 0, '待审核产生');
           switchView('memory');
+          document.querySelector('[data-action="mem-view"][data-view="list"]').click();
           state.memTab = 'items';
           await loadReview();
           renderMemory();
@@ -351,6 +354,7 @@ STEPS = [
         (async () => {
           """ + CHAT_CONTROLS + """
           switchView('memory');
+          document.querySelector('[data-action="mem-view"][data-view="list"]').click();
           await loadReview(); await loadMemories(); await loadProfile(); renderMemory();
           await new Promise(r => setTimeout(r, 300));
           const filters = document.querySelectorAll('[data-action="mem-filter"]').length;
@@ -366,7 +370,8 @@ STEPS = [
           switchView('settings');
           state.settingsSection = 'model'; renderSettings();
           await new Promise(r => setTimeout(r, 200));
-          const modelInline = document.querySelectorAll('#view-settings select').length >= 2;
+          const modelInline = document.querySelectorAll('#view-settings select').length >= 1
+            && document.getElementById('view-settings').innerText.includes('当前模型');
           state.settingsSection = 'usage'; renderSettings();
           const usageInline = document.querySelectorAll('#view-settings .settings-row').length >= 3;
           state.settingsSection = 'report'; renderSettings();
@@ -415,6 +420,109 @@ STEPS = [
           return {created: true, menu: true, confirm: true,
                   noErrorToast: !document.querySelector('.toast.error'),
                   goneFromTree: !document.querySelector(`[data-action="select-project-tree"][data-id="${created.id}"]`)};
+        })()
+    """, lambda r: all(r.values())),
+    ("R15-graph-thinking-run-edit", "chat", """
+        (async () => {
+          """ + CHAT_CONTROLS + """
+          const projs = (await get('/api/projects')).projects;
+          const mainProj = projs.find(p => p.name === 'Continuum') || projs[0];
+          if (mainProj && state.projectId !== mainProj.id) await selectProject(mainProj.id);
+          // 关系图
+          switchView('memory');
+          await waitFor(() => document.querySelectorAll('.graph-node').length > 0, '关系图节点');
+          const nodes = document.querySelectorAll('.graph-node').length;
+          const taskNode = document.querySelector('.graph-node.task') || document.querySelector('.graph-node');
+          taskNode.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+          await new Promise(r => setTimeout(r, 300));
+          const nodeDetail = !!document.querySelector('.graph-detail h3');
+          document.querySelector('[data-action="graph-add-relation"]').click();
+          await new Promise(r => setTimeout(r, 250));
+          const target = document.getElementById('relation-target');
+          const canRelate = !!target && target.options.length > 0;
+          let relationAdded = false;
+          if (canRelate) {
+            target.selectedIndex = target.options.length - 1;
+            document.querySelector('[data-action="graph-relation-submit"]').click();
+            relationAdded = await waitFor(() => document.querySelectorAll('.graph-edge.manual').length > 0, '手动关联');
+          }
+          const manualEdge = document.querySelector('.graph-edge.manual');
+          let relationRemoved = false;
+          if (manualEdge) {
+            manualEdge.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+            await new Promise(r => setTimeout(r, 250));
+            const rm = document.querySelector('[data-action="graph-relation-remove"]');
+            if (rm) {
+              rm.click();
+              relationRemoved = await waitFor(() => document.querySelectorAll('.graph-edge.manual').length === 0, '移除关联');
+            }
+          }
+          // 统一模型 + 思考档位展示
+          switchView('chat');
+          await new Promise(r => setTimeout(r, 250));
+          const thinkingBtn = document.querySelector('[data-action="thinking-open"]');
+          const thinkingDefault = !!thinkingBtn && thinkingBtn.textContent.includes('思考');
+          document.querySelector('[data-action="picker-open"]').click();
+          await new Promise(r => setTimeout(r, 200));
+          const modelPicker = !!document.querySelector('#popover-root .popover');
+          document.body.click();
+          // 项目工作区折叠/展开
+          state.expandedProjectId = state.projectId;
+          renderSidebar();
+          const row = document.querySelector('.tree-project-row');
+          row.click();
+          await new Promise(r => setTimeout(r, 250));
+          const collapsed = document.querySelectorAll('.tree-session').length === 0;
+          document.querySelector('.tree-project-row').click();
+          await new Promise(r => setTimeout(r, 250));
+          const expandedAgain = document.querySelectorAll('.tree-session').length > 0;
+          // 周报运行重命名 / 编辑正文 / 删除
+          switchView('report');
+          await waitFor(() => state.runs.length > 0, '运行记录');
+          const run = state.runs.find(r => r.status === 'succeeded');
+          if (!run) return {nodes, nodeDetail, canRelate, relationAdded, relationRemoved,
+                            thinkingDefault, modelPicker, runsMenu: false};
+          const more = document.querySelector(`[data-action="run-more"][data-run-id="${run.id}"]`);
+          if (!more) return {nodes, nodeDetail, canRelate, relationAdded, relationRemoved,
+                            thinkingDefault, modelPicker, runsMenu: false};
+          more.click();
+          await new Promise(r => setTimeout(r, 200));
+          document.querySelector('[data-action="run-rename"]').click();
+          await new Promise(r => setTimeout(r, 200));
+          document.getElementById('run-title').value = '回归运行';
+          document.querySelector('[data-action="run-rename-submit"]').click();
+          const renamed = await waitFor(async () => {
+            const rs = (await get(`/api/projects/${state.projectId}/reports`)).runs;
+            return rs.some(r => r.id === run.id && r.title === '回归运行');
+          }, '运行重命名');
+          const more2 = document.querySelector(`[data-action="run-more"][data-run-id="${run.id}"]`);
+          more2.click();
+          await new Promise(r => setTimeout(r, 200));
+          document.querySelector('[data-action="run-edit"]').click();
+          await new Promise(r => setTimeout(r, 500));
+          const ta = document.getElementById('run-markdown');
+          if (!ta) return {nodes, nodeDetail, canRelate, relationAdded, relationRemoved,
+                          thinkingDefault, modelPicker, runsMenu: true, renamed, edited: false, deleted: false};
+          ta.value = ta.value + '\\n\\n回归编辑标记';
+          document.querySelector('[data-action="run-edit-submit"]').click();
+          const edited = await waitFor(async () => {
+            const f = await get(`/api/runs/${run.id}/file`);
+            return (f.markdown || '').includes('回归编辑标记');
+          }, '报告正文保存');
+          const more3 = document.querySelector(`[data-action="run-more"][data-run-id="${run.id}"]`);
+          more3.click();
+          await new Promise(r => setTimeout(r, 200));
+          document.querySelector('[data-action="run-delete"]').click();
+          await new Promise(r => setTimeout(r, 250));
+          document.querySelector('[data-action="run-delete-confirm"]').click();
+          const deleted = await waitFor(async () => {
+            const res = await fetch(base + `/api/runs/${run.id}`);
+            return res.status === 404;
+          }, '删除运行');
+          return {nodes, nodeDetail, canRelate, relationAdded, relationRemoved,
+                  thinkingDefault, modelPicker, collapsed, expandedAgain,
+                  runsMenu: true, renamed: !!renamed,
+                  edited: !!edited, deleted: !!deleted};
         })()
     """, lambda r: all(r.values())),
 ]

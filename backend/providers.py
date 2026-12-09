@@ -14,7 +14,7 @@ from .errors import ServiceError
 
 TEMPLATES = {
     "deepseek": {"name": "DeepSeek", "base_url": "https://api.deepseek.com/v1",
-                 "models": ["deepseek-chat", "deepseek-reasoner"]},
+                 "models": ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"]},
     "openai": {"name": "OpenAI", "base_url": "https://api.openai.com/v1",
                "models": ["gpt-4o", "gpt-4o-mini"]},
     "anthropic": {"name": "Anthropic（OpenAI 兼容端点）",
@@ -27,7 +27,7 @@ TEMPLATES = {
     "mimo": {"name": "MiMo", "base_url": "https://api.xiaomimimo.com/v1",
              "models": ["mimo-v2.6-flash", "mimo-v2.6-pro"]},
 }
-KNOWN_CONTEXT = {
+KNOWN_CONTEXT = {"deepseek-flash": 131072,
     "deepseek-chat": 131072, "deepseek-reasoner": 131072,
     "gpt-4o": 128000, "gpt-4o-mini": 128000,
     "moonshot-v1-8k": 8192, "moonshot-v1-32k": 32768,
@@ -35,6 +35,11 @@ KNOWN_CONTEXT = {
     "mimo-v2.6-flash": 262144, "mimo-v2.6-pro": 262144,
     "claude-3-5-sonnet-latest": 200000,
 }
+DEEPSEEK_THINKING = {"supported_levels": ["off", "low", "high", "max"],
+                     "default": "high"}
+MODEL_THINKING = {"deepseek-flash": DEEPSEEK_THINKING,
+                  "deepseek-chat": DEEPSEEK_THINKING,
+                  "deepseek-reasoner": DEEPSEEK_THINKING}
 ROLES = ("reply", "judge", "report_evidence", "report_draft")
 
 
@@ -192,8 +197,18 @@ class ProviderStore:
                 meta = next((m for m in p["models"] if m["id"] == mid), {})
                 out.append({"id": mid, "provider_id": p["id"], "provider_name": p["name"],
                             "name": meta.get("name") or mid,
-                            "context_window": meta.get("context_window") or KNOWN_CONTEXT.get(mid)})
+                            "context_window": meta.get("context_window") or KNOWN_CONTEXT.get(mid),
+                            "thinking": self.thinking_capability(p["id"], mid)})
         return out
+
+    def thinking_capability(self, provider_id: str, model_id: str) -> dict:
+        try:
+            p = self.get(provider_id)
+        except ServiceError:
+            return {"supported_levels": [], "default": None}
+        if p.get("template") != "deepseek":
+            return {"supported_levels": [], "default": None}
+        return MODEL_THINKING.get(model_id) or {"supported_levels": [], "default": None}
 
     def resolve(self, role: str | None = None) -> dict | None:
         sel = (self.data.get("roles") or {}).get(role) if role else None

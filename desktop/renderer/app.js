@@ -286,6 +286,18 @@ const state = {
   memoriesArchived: null,
   memAdd: { scope: 'project', kind: 'task', dimension: 'preference' },
   reportFocusRef: null,
+  memView: 'graph',
+  memScope: 'project',
+  graph: null,
+  graphLoading: false,
+  graphError: '',
+  graphFocus: null,
+  graphView: { x: 0, y: 0, k: 1 },
+  graphKind: '',
+  graphStatus: 'active',
+  graphQuery: '',
+  catalog: [],
+  thinking: {},
 };
 
 /* 待处理请求保留原输入，供重试或与后端记录对账。 */
@@ -913,6 +925,87 @@ function finishRun(run) {
   }
 }
 
+function openRunRename(runId) {
+  const run = (state.runs || []).find((r) => r.id === runId)
+    || (state.runDetail && state.runDetail.id === runId ? state.runDetail : null);
+  pushModal(`重命名运行 #${runId}`, `
+    <label class="field"><span>名称（可空，用于区分运行）</span>
+      <input type="text" id="run-title" maxlength="120" value="${esc((run && run.title) || '')}"></label>`,
+    `<button class="btn" data-action="modal-close">取消</button>
+     <button class="btn primary" data-action="run-rename-submit" data-id="${esc(runId)}">保存</button>`);
+}
+
+async function submitRunRename() {
+  const input = document.getElementById('run-title');
+  const btn = document.querySelector('[data-action="run-rename-submit"]');
+  if (!input || !btn) return;
+  try {
+    const updated = await api(`/api/runs/${btn.dataset.id}`, {
+      method: 'PATCH', body: { title: input.value } });
+    state.runs = state.runs.map((r) => r.id === updated.id ? { ...r, ...updated } : r);
+    if (state.runDetail && state.runDetail.id === updated.id) state.runDetail = { ...state.runDetail, ...updated };
+    closeAllModals();
+    renderReport();
+    toast('运行已重命名', 'success');
+  } catch (err) { handleApiError(err); }
+}
+
+async function openRunEdit(runId) {
+  let markdown = state.runDetail && state.runDetail.id === runId && state.runFile
+    ? state.runFile.markdown : '';
+  if (!markdown) {
+    try {
+      const f = await api(`/api/runs/${runId}/file`);
+      markdown = f.markdown || '';
+    } catch (err) { handleApiError(err); return; }
+  }
+  state.runEditing = runId;
+  pushModal(`编辑报告正文 · 运行 #${runId}`, `
+    <label class="field"><span>Markdown 正文（保存后同步导出文件）</span>
+      <textarea id="run-markdown" rows="18" class="mono">${esc(markdown)}</textarea></label>`,
+    `<button class="btn" data-action="modal-close">取消</button>
+     <button class="btn primary" data-action="run-edit-submit">保存正文</button>`);
+}
+
+async function submitRunEdit() {
+  const ta = document.getElementById('run-markdown');
+  if (!ta || !state.runEditing) return;
+  try {
+    const res = await api(`/api/runs/${state.runEditing}/file`, {
+      method: 'PATCH', body: { markdown: ta.value } });
+    state.runFile = { path: res.path, markdown: res.markdown };
+    closeAllModals();
+    renderReport();
+    toast('报告正文已保存', 'success');
+  } catch (err) { handleApiError(err); }
+}
+
+function confirmDeleteRun(runId) {
+  state.deleteRunId = runId;
+  pushModal('删除运行记录', `
+    <p>确定删除运行 #${runId}？</p>
+    <p class="small-text muted">运行记录与导出的 Markdown 文件将一并删除；已写入的项目记忆不受影响。</p>`,
+    `<button class="btn" data-action="modal-close">取消</button>
+     <button class="btn danger" data-action="run-delete-confirm">删除运行</button>`);
+}
+
+async function doDeleteRun() {
+  const id = state.deleteRunId;
+  if (!id) return;
+  try {
+    await api(`/api/runs/${id}`, { method: 'DELETE' });
+    closeAllModals();
+    state.deleteRunId = null;
+    state.runs = state.runs.filter((r) => r.id !== id);
+    if (state.selectedRunId === id) {
+      state.selectedRunId = null; state.runDetail = null; state.runFile = null;
+      closeRunStream();
+    }
+    renderReport();
+    toast('运行已删除', 'success');
+  } catch (err) { handleApiError(err); }
+}
+
 // ---------- 聊天动作 ----------
 
 async function sendChat(content, { replyToEventId = null, requestId = null } = {}) {
@@ -939,7 +1032,8 @@ async function sendChat(content, { replyToEventId = null, requestId = null } = {
     try {
       result = await api(`/api/threads/${selection.id}/messages`, {
         method: 'POST',
-        body: { request_id: rid, content, reply_to_event_id: replyToEventId },
+        body: { request_id: rid, content, reply_to_event_id: replyToEventId,
+                thinking_level: currentThinking() },
       });
       if (result?.event?.request_id !== rid) throw new Error('未收到完整的发送回执');
       if (result.streaming) {
@@ -1510,6 +1604,7 @@ function switchView(view) {
     loadReview();
     loadProfile();
     loadLearning().catch(() => {});
+    if (state.memView === 'graph') loadMemoryGraph();
   }
   if (view === 'report' && state.projectId) loadRuns().catch(handleApiError);
   if (view === 'model') { loadModelStatus().catch(handleApiError); loadProviders(); }
@@ -1558,7 +1653,7 @@ function applyCompact() {
 function renderSidebar() {
   const root = document.getElementById('sidebar');
   const q = state.wsSearch.trim().toLowerCase();
-  const expandedId = state.expandedProjectId || state.projectId;
+  const expandedId = state.expandedProjectId;
   const tree = state.projects.map((p) => {
     const expanded = p.id === expandedId;
     let sessions = '';
@@ -1677,6 +1772,91 @@ async function saveThreadModel(override) {
   }
 }
 
+function thinkingKey() {
+  const m = state.activeModel;
+  return m ? `${m.provider_id}|${m.model_id}` : 'default';
+}
+
+function thinkingCapability() {
+  const m = state.activeModel;
+  const entry = (state.catalog || []).find((c) =>
+    c.provider_id === (m && m.provider_id) && c.id === (m && m.model_id));
+  return (entry && entry.thinking) || { supported_levels: [], default: null };
+}
+
+function currentThinking() {
+  const cap = thinkingCapability();
+  if (!cap.supported_levels || !cap.supported_levels.length) return null;
+  const saved = state.thinking[thinkingKey()];
+  return saved && cap.supported_levels.includes(saved) ? saved : cap.default;
+}
+
+function thinkingLabel() {
+  const cap = thinkingCapability();
+  const level = currentThinking();
+  if (!cap.supported_levels || !cap.supported_levels.length) return '思考 · 模型默认';
+  const zh = { off: 'Off', low: 'Low', high: 'High', max: 'Max' };
+  return `思考 · ${zh[level] || level || '默认'}`;
+}
+
+function setThinking(level) {
+  const cap = thinkingCapability();
+  if (level && (!cap.supported_levels || !cap.supported_levels.includes(level))) return;
+  state.thinking[thinkingKey()] = level;
+  try { localStorage.setItem('annie.thinking', JSON.stringify(state.thinking)); } catch (_) { /* 忽略 */ }
+  renderChat();
+}
+
+function loadThinking() {
+  try { state.thinking = JSON.parse(localStorage.getItem('annie.thinking') || '{}') || {}; }
+  catch (_) { state.thinking = {}; }
+}
+
+function showThinkingPicker(anchor) {
+  const cap = thinkingCapability();
+  const levels = cap.supported_levels || [];
+  const root = document.getElementById('popover-root');
+  const cur = currentThinking();
+  const items = levels.length
+    ? levels.map((lv) => `<button class="popover-item ${lv === cur ? 'active' : ''}" data-action="thinking-select" data-level="${lv}">
+        <span class="p-main">${lv === 'off' ? 'Off · 关闭思考' : lv === 'low' ? 'Low · 轻度' : lv === 'high' ? 'High · 默认' : 'Max · 最大'}</span>
+        ${lv === cur ? '<span class="p-sub">当前</span>' : ''}</button>`).join('')
+    : '<div class="popover-item muted">该模型未声明思考档位，使用模型默认</div>';
+  root.innerHTML = `<div class="popover picker-pop" role="menu">
+    <div class="picker-group"><div class="picker-group-name">思考程度 · 下一轮生效</div>${items}</div></div>`;
+  root.classList.remove('hidden');
+  const pop = root.firstElementChild;
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = `${Math.min(Math.max(8, r.left), window.innerWidth - pop.offsetWidth - 8)}px`;
+  let top = r.top - pop.offsetHeight - 6;
+  if (top < 8) top = Math.min(r.bottom + 6, window.innerHeight - pop.offsetHeight - 8);
+  pop.style.top = `${top}px`;
+}
+
+async function loadCatalog() {
+  try {
+    const data = await api('/api/models/catalog');
+    state.catalog = data.models || [];
+    if (state.view === 'settings') renderSettings();
+    if (state.view === 'chat') renderChat();
+  } catch (_) { /* 保留空目录 */ }
+}
+
+/* ---------- 全局当前模型选择（聊天与设置共用） ---------- */
+async function chooseGlobalModel(providerId, modelId) {
+  try {
+    const res = await api('/api/models/active', {
+      method: 'PUT', body: { provider_id: providerId, model_id: modelId } });
+    state.activeModel = res.active || { provider_id: providerId, model_id: modelId };
+    toast(`当前模型：${providerId} / ${modelId}`, 'success');
+    loadModelStatus().catch(() => {});
+    loadCatalog();
+    renderSidebar();
+    if (state.view === 'chat') renderChat();
+    if (state.view === 'settings') renderSettings();
+  } catch (err) { handleApiError(err); }
+}
+
 /* ---------- 逐条回执 ---------- */
 function receiptsHtmlFor(messageId) {
   const turn = state.turns.find((t) => t.reply_message_id === messageId);
@@ -1727,7 +1907,10 @@ async function openReceipt(turnId, index) {
       ${r.version ? `<div class="kv"><span class="k">版本</span><span class="v">v${esc(r.version)}</span></div>` : ''}
       ${quote ? `<div class="receipt-quote">「${esc(quote)}」</div>` : ''}
       ${sourceLine ? `<div class="small-text muted">${sourceLine}</div>` : ''}
-    </div>`, '<button class="btn" data-action="modal-close">关闭</button>');
+    </div>`, `
+      ${r.type === 'profile' && r.claim_id ? `<button class="btn" data-action="graph-locate" data-type="profile" data-id="${esc(r.claim_id)}" data-scope="${esc(r.scope || 'personal')}">在关系图中查看</button>` : ''}
+      ${r.type === 'memory' && r.item_id ? `<button class="btn" data-action="graph-locate" data-type="memory" data-id="${esc(r.item_id)}" data-scope="${esc(r.scope || 'project')}">在关系图中查看</button>` : ''}
+      <button class="btn" data-action="modal-close">关闭</button>`);
 }
 
 function highlightText(text, q) {
@@ -1859,7 +2042,8 @@ function renderChat() {
               ${p ? '' : 'disabled'}>${esc(state.composerDraft)}</textarea>
             <div class="composer-bar">
               <button class="plus-btn" data-action="plus-menu" data-popover aria-label="工具菜单" title="工具菜单">＋</button>
-              <button class="model-picker" data-action="picker-open" data-popover aria-label="选择回复模型" title="选择本会话回复模型">${icon('target', 13)}<span class="m-name">${esc(threadModelLabel())}</span>${icon('chevdown', 12)}</button>
+              <button class="model-picker" data-action="picker-open" data-popover aria-label="选择当前模型" title="全应用当前模型">${icon('target', 13)}<span class="m-name">${esc(activeModelLabel())}</span>${icon('chevdown', 12)}</button>
+              <button class="model-picker thinking-picker" data-action="thinking-open" data-popover aria-label="选择思考程度" title="思考程度（下一轮生效）">${esc(thinkingLabel())}${icon('chevdown', 12)}</button>
               <span class="kbd-hint">${state.prefs.sendKey === 'ctrl_enter' ? 'Ctrl+Enter 发送 · Enter 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
               ${state.activeTurn ? `<button class="send-btn stop" data-action="stop-generation" aria-label="停止生成">停止 ■</button>` : `<button class="send-btn" data-action="send-message" aria-label="发送" ${sendEnabled ? '' : 'disabled'}>发送 ${icon('send', 14)}</button>`}
             </div>
@@ -1975,7 +2159,11 @@ function usageHtmlFor(messageId) {
   const u = usageForMessage(messageId);
   if (!u) return '';
   if (!u.usage_reported) return '<span class="msg-usage muted">用量未报告</span>';
-  return `<span class="msg-usage muted">用量 ${esc(u.total_tokens)} tok · ${esc(u.seconds)}s</span>`;
+  const bits = [`用量 ${u.total_tokens} tok`];
+  if (u.hit_rate != null) bits.push(`缓存命中 ${u.hit_rate}%`);
+  if (u.thinking_level) bits.push(`思考 ${u.thinking_level}`);
+  bits.push(`${u.seconds}s`);
+  return `<span class="msg-usage muted">${esc(bits.join(' · '))}</span>`;
 }
 
 function activeModelLabel() {
@@ -2237,14 +2425,23 @@ function locateEvent(eventId) {
 
 // ---------- 记忆面板 ----------
 
+let graphSearchTimer = null;
+
 function renderMemory() {
   const root = document.getElementById('view-memory');
   const p = currentProject();
-  if (!p) { root.innerHTML = '<div class="empty-tip">请先在左侧工作区添加项目。</div>'; return; }
-  const head = `<div class="page-head"><h2>项目记忆</h2><span class="muted">当前项目：${esc(p.name)}</span>
+  if (!p && state.memScope === 'project') { state.memScope = 'personal'; }
+  const head = `<div class="page-head"><h2>项目记忆</h2>
+    <span class="muted">${state.memScope === 'personal' ? '个人画像 · 跨项目' : `当前项目：${esc(p ? p.name : '')}`}</span>
     <span class="spacer"></span>
+    <button class="btn small ${state.memView === 'graph' ? 'primary' : ''}" data-action="mem-view" data-view="graph">关系图</button>
+    <button class="btn small ${state.memView === 'list' ? 'primary' : ''}" data-action="mem-view" data-view="list">列表</button>
     <button class="btn small" data-action="mem-add-focus">添加记忆</button>
     <button class="btn small" data-action="mem-refresh">刷新</button></div>`;
+  if (state.memView === 'graph') {
+    root.innerHTML = head + memoryGraphHtml();
+    return;
+  }
   root.innerHTML = head + `<div class="page-scroll"><div class="page-col memory-sections">
     ${learningHtml()}
     ${reviewSuggestionsHtml()}
@@ -2252,6 +2449,234 @@ function renderMemory() {
     ${savedMemorySectionHtml()}
     ${addMemorySectionHtml()}
   </div></div>`;
+}
+
+/* ---------- 记忆关系图 ---------- */
+
+async function loadMemoryGraph() {
+  state.graphLoading = true; state.graphError = ''; state.graph = null;
+  if (state.view === 'memory' && state.memView === 'graph') renderMemory();
+  try {
+    const params = new URLSearchParams({
+      scope: state.memScope, status: state.graphStatus, limit: '160', expand: '1' });
+    if (state.memScope === 'project' && state.projectId) params.set('project_id', state.projectId);
+    if (state.graphKind) params.set('kind', state.graphKind);
+    if (state.graphQuery) params.set('q', state.graphQuery);
+    if (state.graphFocus) params.set('focus', state.graphFocus);
+    state.graph = await api(`/api/memory/graph?${params.toString()}`);
+  } catch (err) {
+    state.graphError = err.message || '图加载失败';
+  } finally {
+    state.graphLoading = false;
+    if (state.view === 'memory' && state.memView === 'graph') renderMemory();
+  }
+}
+
+function memoryGraphHtml() {
+  if (state.graphLoading) return '<div class="empty-tip">正在加载记忆关系图…</div>';
+  if (state.graphError) {
+    return `<div class="empty-tip">关系图加载失败：${esc(state.graphError)}<br>
+      <button class="btn small" data-action="graph-refresh">重试</button></div>`;
+  }
+  if (!state.graph) {
+    loadMemoryGraph();
+    return '<div class="empty-tip">正在加载记忆关系图…</div>';
+  }
+  const g = state.graph;
+  const pos = graphLayout(g);
+  const v = state.graphView;
+  const nodeById = new Map(g.nodes.map((n) => [n.id, n]));
+  const edges = g.edges.map((e) => {
+    const a = pos[e.source], b = pos[e.target];
+    if (!a || !b) return '';
+    const cls = e.type === 'manual' ? 'manual' : e.type === 'source' ? 'source'
+      : e.type === 'focus' ? 'focus' : 'system';
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    const label = e.type === 'manual' || e.type === 'focus'
+      ? `<text class="edge-label" x="${mx}" y="${my - 4}">${esc(e.label || '')}</text>` : '';
+    return `<g class="graph-edge ${cls}" data-action="graph-edge" data-edge-id="${esc(e.id)}">
+      <line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"></line>${label}</g>`;
+  }).join('');
+  const focus = state.graphFocus;
+  const neighbors = new Set([focus]);
+  for (const e of g.edges) {
+    if (e.source === focus) neighbors.add(e.target);
+    if (e.target === focus) neighbors.add(e.source);
+  }
+  const nodes = g.nodes.map((n) => {
+    const pt = pos[n.id];
+    if (!pt) return '';
+    const dim = focus && !neighbors.has(n.id) ? ' dim' : '';
+    return `<g class="graph-node ${esc(n.type)} ${esc(n.kind || '')} ${esc(n.status)}${dim}"
+        transform="translate(${pt.x},${pt.y})" data-action="graph-node" data-node-id="${esc(n.id)}" tabindex="0" role="button">
+      <rect x="-78" y="-27" width="156" height="54" rx="12"></rect>
+      <text class="node-title" y="-3">${esc((n.title || '').slice(0, 16))}</text>
+      <text class="node-sub" y="16">${esc(nodeSub(n))}</text>
+    </g>`;
+  }).join('');
+  const kinds = [['', '全部类型'], ['task', '任务'], ['focus', '优先事项'],
+                 ['decision', '决定'], ['report_preference', '周报偏好']];
+  if (state.memScope === 'personal') kinds.splice(0, kinds.length,
+    ['', '全部'], ['preference', '偏好'], ['habit', '习惯'], ['goal', '目标'],
+    ['fact', '事实'], ['experience', '经历']);
+  const drawer = graphDetailHtml(g, nodeById);
+  return `<div class="graph-page">
+    <div class="graph-toolbar">
+      <button class="chip ${state.memScope === 'project' ? 'active' : ''}" data-action="mem-scope" data-scope="project">项目记忆</button>
+      <button class="chip ${state.memScope === 'personal' ? 'active' : ''}" data-action="mem-scope" data-scope="personal">个人画像</button>
+      <input type="text" id="graph-query" class="mem-search" placeholder="搜索节点" value="${esc(state.graphQuery)}">
+      ${kinds.map(([k, l]) => `<button class="chip ${state.graphKind === k ? 'active' : ''}" data-action="graph-kind" data-kind="${k}">${l}</button>`).join('')}
+      <button class="chip ${state.graphStatus === 'active' ? 'active' : ''}" data-action="graph-status" data-status="active">有效</button>
+      <button class="chip ${state.graphStatus === 'archived' ? 'active' : ''}" data-action="graph-status" data-status="archived">已归档</button>
+      <button class="chip ${state.graphStatus === 'pending' ? 'active' : ''}" data-action="graph-status" data-status="pending">待审核</button>
+      <span class="spacer"></span>
+      <button class="btn small" data-action="graph-zoom" data-delta="0.15">放大</button>
+      <button class="btn small" data-action="graph-zoom" data-delta="-0.15">缩小</button>
+      <button class="btn small" data-action="graph-fit">适配</button>
+      <button class="btn small" data-action="graph-refresh">刷新</button>
+    </div>
+    <div class="graph-body">
+      <div class="graph-canvas" id="graph-canvas">
+        <svg viewBox="-500 -400 1000 800" preserveAspectRatio="xMidYMid meet">
+          <g transform="translate(${v.x},${v.y}) scale(${v.k})">${edges}${nodes}</g>
+        </svg>
+        ${!g.nodes.length ? '<div class="empty-tip">当前筛选下没有记忆节点。可以切换范围或列表视图添加记忆。</div>' : ''}
+      </div>
+      ${drawer}
+    </div>
+  </div>`;
+}
+
+function nodeSub(n) {
+  const kindZh = { task: '任务', focus: '优先事项', decision: '决定',
+                   report_preference: '周报偏好', preference: '偏好', habit: '习惯',
+                   goal: '目标', fact: '事实', experience: '经历' };
+  const statusZh = { active: '有效', archived: '已归档', pending: '待审核', source: '来源' };
+  const bits = [kindZh[n.kind] || n.type, statusZh[n.status] || n.status];
+  if (n.meta && n.meta.progress) {
+    bits.push({ todo: '待办', doing: '进行中', blocked: '阻塞', done: '完成',
+                cancelled: '取消' }[n.meta.progress] || n.meta.progress);
+  }
+  if (n.version) bits.push('v' + n.version);
+  return bits.join(' · ');
+}
+
+function graphLayout(g) {
+  const groups = { focus: [], task: [], other: [], profile: [], review: [], message: [] };
+  for (const n of g.nodes) {
+    if (n.type === 'message') groups.message.push(n);
+    else if (n.type === 'profile') groups.profile.push(n);
+    else if (n.type === 'review') groups.review.push(n);
+    else if (n.kind === 'focus') groups.focus.push(n);
+    else if (n.kind === 'task') groups.task.push(n);
+    else groups.other.push(n);
+  }
+  const pos = {};
+  const ring = (arr, radius, start = -Math.PI / 2) => {
+    arr.forEach((n, i) => {
+      const a = start + (i / Math.max(arr.length, 1)) * Math.PI * 2;
+      pos[n.id] = { x: Math.cos(a) * radius, y: Math.sin(a) * radius };
+    });
+  };
+  if (groups.focus.length) {
+    groups.focus.forEach((n, i) => { pos[n.id] = { x: 0, y: i * 10 }; });
+  }
+  ring(groups.task, 155);
+  ring(groups.other, 265);
+  ring(groups.profile, 335);
+  ring(groups.review, 385);
+  ring(groups.message, 450);
+  return pos;
+}
+
+function graphDetailHtml(g, nodeById) {
+  const id = state.graphFocus;
+  if (!id || !nodeById.has(id)) {
+    return `<div class="graph-detail empty"><div class="small-text muted">
+      点击节点查看状态、版本、来源与关联；点击手动连线可移除关联。<br>
+      共 ${g.nodes.length} 个节点 · ${g.edges.length} 条连线${g.truncated ? ' · 已截断' : ''}</div></div>`;
+  }
+  const n = nodeById.get(id);
+  const rels = g.edges.filter((e) => e.source === id || e.target === id);
+  const relHtml = rels.map((e) => {
+    const otherId = e.source === id ? e.target : e.source;
+    const other = nodeById.get(otherId);
+    return `<div class="graph-rel">${e.type === 'manual' ? '手动关联' : e.label || e.type}
+      · <button class="link-btn" data-action="graph-node" data-node-id="${esc(otherId)}">${esc((other && other.title) || otherId)}</button>
+      ${e.type === 'manual' ? `<button class="btn small danger" data-action="graph-relation-remove" data-relation-id="${esc(e.relation_id)}">移除</button>` : ''}</div>`;
+  }).join('');
+  const isMemory = n.type === 'memory';
+  const isProfile = n.type === 'profile';
+  const itemId = n.meta && (n.meta.item_id || n.meta.claim_id);
+  return `<div class="graph-detail">
+    <div class="graph-detail-head">
+      <span class="badge ${n.status === 'active' ? 'green' : n.status === 'pending' ? 'amber' : 'gray'}">${esc(nodeSub(n))}</span>
+      <span class="small-text muted">${esc(n.id)}</span>
+    </div>
+    <h3>${esc(n.title || '')}</h3>
+    <div class="small-text muted">作用范围：${n.scope === 'personal' ? '个人跨会话' : '本项目'}${n.version ? ` · 版本 v${esc(n.version)}` : ''}</div>
+    <div class="graph-rel-list">${relHtml || '<div class="small-text muted">暂无关联</div>'}</div>
+    <div class="config-actions">
+      ${isMemory ? `<button class="btn small" data-action="mem-edit" data-item-id="${esc(itemId)}">编辑</button>
+        <button class="btn small" data-action="mem-history" data-item-id="${esc(itemId)}">历史</button>
+        <button class="btn small" data-action="mem-source" data-item-id="${esc(itemId)}">来源</button>
+        <button class="btn small danger" data-action="mem-archive" data-item-id="${esc(itemId)}">归档</button>` : ''}
+      ${isProfile ? `<button class="btn small" data-action="profile-edit" data-id="${esc(itemId)}">编辑</button>
+        <button class="btn small" data-action="profile-history" data-id="${esc(itemId)}">历史</button>
+        <button class="btn small danger" data-action="profile-archive" data-id="${esc(itemId)}">归档</button>` : ''}
+      ${(isMemory || isProfile) ? `<button class="btn small primary" data-action="graph-add-relation">添加关联</button>` : ''}
+      <button class="btn small" data-action="graph-clear-focus">取消聚焦</button>
+    </div>
+  </div>`;
+}
+
+function openGraphRelationModal() {
+  const g = state.graph || { nodes: [] };
+  const id = state.graphFocus;
+  const target = g.nodes.find((n) => n.id === id);
+  if (!target) return;
+  const candidates = g.nodes.filter((n) => (n.type === 'memory' || n.type === 'profile')
+    && n.id !== id && n.status === 'active');
+  state.relationDraft = { left: target, note: '' };
+  pushModal(`添加关联 · ${target.title || target.id}`, `
+    <label class="field"><span>关联到</span>
+      <select id="relation-target">
+        ${candidates.map((n) => `<option value="${esc(n.id)}">${esc(n.title || n.id)} · ${esc(nodeSub(n))}</option>`).join('')}
+      </select></label>
+    <label class="field"><span>备注（可空）</span><input type="text" id="relation-note" maxlength="200"></label>
+    <p class="small-text muted">同一范围的两条有效记忆；重复或反向添加会复用同一条关联。</p>`,
+    `<button class="btn" data-action="modal-close">取消</button>
+     <button class="btn primary" data-action="graph-relation-submit">保存关联</button>`);
+}
+
+async function submitGraphRelation() {
+  const targetSel = document.getElementById('relation-target');
+  const note = (document.getElementById('relation-note') || {}).value || '';
+  const left = state.relationDraft && state.relationDraft.left;
+  if (!targetSel || !left) return;
+  const rightId = targetSel.value;
+  const [rt, ri] = rightId.split(':');
+  const [lt, li] = left.id.split(':');
+  try {
+    await api('/api/memory/relations', { method: 'POST', body: {
+      scope: state.memScope,
+      project_id: state.memScope === 'project' ? state.projectId : null,
+      left: { type: lt, id: Number(li) },
+      right: { type: rt, id: Number(ri) },
+      note, request_id: crypto.randomUUID(),
+    } });
+    closeAllModals();
+    toast('已添加手动关联', 'success');
+    await loadMemoryGraph();
+  } catch (err) { handleApiError(err); }
+}
+
+async function removeGraphRelation(relationId) {
+  try {
+    await api(`/api/memory/relations/${relationId}`, { method: 'DELETE' });
+    toast('已移除关联', 'success');
+    await loadMemoryGraph();
+  } catch (err) { handleApiError(err); }
 }
 
 function profileSectionHtml() {
@@ -2688,6 +3113,7 @@ function renderReport() {
       <div class="run-line"><span>#${esc(r.id)}</span>${runStatusBadge(r.status)}
         <span class="small-text muted">${esc(r.start_date)} ~ ${esc(addDays(r.end_date, -1))}</span></div>
       <div class="run-time">${esc(fmtTime(r.created_at))}</div>
+      <button class="thread-more run-more" data-action="run-more" data-run-id="${esc(r.id)}" data-popover aria-label="运行操作" title="运行操作">⋯</button>
     </div>`).join('');
   root.innerHTML = `
     <div class="page-head"><h2>周报任务</h2><span class="muted">当前项目：${esc(p.name)}</span>
@@ -2724,7 +3150,9 @@ function renderRunDetail() {
       <span class="step-detail">${esc(s.detail || '')}${s.at ? ` · ${esc(fmtTime(s.at))}` : ''}</span>
     </div>`).join('');
   let html = `<h3>运行 #${esc(run.id)} ${runStatusBadge(run.status)}
-    <span class="small-text muted">${esc(run.start_date)} ~ ${esc(addDays(run.end_date, -1))}</span></h3>
+    <span class="small-text muted">${esc(run.start_date)} ~ ${esc(addDays(run.end_date, -1))}</span>
+    <button class="icon-btn" data-action="run-more" data-run-id="${esc(run.id)}" data-popover aria-label="运行操作" title="运行操作">⋯</button></h3>
+    ${run.title ? `<div class="small-text muted">名称：${esc(run.title)}</div>` : ''}
     <div class="steps">${steps}</div>`;
   if (run.status === 'failed') {
     const advice = ADVICE[run.error_code];
@@ -3025,6 +3453,20 @@ function validateProviderForm(form, hasSavedKey) {
     if (cw != null && (!Number.isInteger(cw) || cw < 1024 || cw > 10000000)) errors.push(`上下文窗口不合法：${m.id}`);
   }
   return errors;
+}
+
+function openProviderVendorPicker() {
+  const names = [['deepseek', 'DeepSeek'], ['openai', 'OpenAI'], ['kimi', 'Kimi'],
+                 ['qwen', 'Qwen'], ['mimo', 'MiMo'], ['custom', '自定义兼容服务']];
+  pushModal('添加服务商 · 选择厂商', `
+    <p class="small-text muted">先选择厂商预设，再填写 API Key 与模型；可展开「高级」修改服务地址与名称。</p>
+    <div class="vendor-grid">
+      ${names.map(([id, label]) => `<button class="card vendor-card" data-action="vendor-pick" data-template="${id}">
+        <strong>${esc(label)}</strong>
+        <span class="small-text muted">${id === 'custom' ? '任意 OpenAI 兼容地址' : esc(((state.templates || {})[id] || {}).base_url || '')}</span>
+      </button>`).join('')}
+    </div>`,
+    '<button class="btn" data-action="modal-close">取消</button>');
 }
 
 function openProviderForm(existing) {
@@ -3369,6 +3811,11 @@ function renderUsage() {
   }), { calls: 0, total: 0, seconds: 0, cost: 0, hasCost: false });
   const cachedSum = u.day.reduce((s, b) => s + b.cached, 0);
   const freshSum = u.day.reduce((s, b) => s + Math.max(0, b.input - b.cached), 0);
+  const hitTokens = u.day.reduce((s, b) => s + (b.cache_hit_tokens || 0), 0);
+  const hitPrompt = u.day.reduce((s, b) => s + (b.cache_prompt_tokens || 0), 0);
+  const hitRate = hitPrompt ? (hitTokens / hitPrompt * 100).toFixed(2) : null;
+  const reportedCalls = u.day.reduce((s, b) => s + (b.cache_known_calls || 0), 0);
+  const coverage = totals.calls ? (reportedCalls / totals.calls * 100).toFixed(1) : '0.0';
   const callsRows = u.calls.map((c) => `
     <tr>
       <td>${esc(fmtTime(c.created_at))}</td>
@@ -3400,6 +3847,7 @@ function renderUsage() {
         <label class="field"><span>开始日期（可空）</span><input type="date" data-change="usage-from" value="${esc(u.from)}"></label>
         <label class="field"><span>结束日期（可空）</span><input type="date" data-change="usage-to" value="${esc(u.to)}"></label>
         <span class="small-text muted">合计 ${fmtNum(totals.calls)} 次调用 · ${fmtNum(totals.total)} tok · ${esc(totals.seconds.toFixed(1))}s${totals.hasCost ? ` · 估算 ¥${totals.cost.toFixed(4)}` : ' · 未配置单价，不显示金额'}</span>
+        <span class="small-text muted">输入缓存命中率 ${hitRate == null ? '未报告' : hitRate + '%'} · 计量覆盖 ${coverage}%</span>
       </div>
       <div class="card"><h3 style="margin:0 0 8px;font-size:14px">按日堆叠（输入/缓存/输出）</h3>${svgStackedDay(u.day)}</div>
       <div class="card"><h3 style="margin:0 0 8px;font-size:14px">按模型</h3>${svgModelBars(u.model)}</div>
@@ -3576,6 +4024,53 @@ async function doDeleteProject() {
   }
 }
 
+/* ---------- 关系图画布：拖动平移与滚轮缩放 ---------- */
+let graphDrag = null;
+
+function applyGraphTransform() {
+  const g = document.querySelector('#graph-canvas svg > g');
+  if (!g) return;
+  const v = state.graphView;
+  g.setAttribute('transform', `translate(${v.x},${v.y}) scale(${v.k})`);
+}
+
+document.addEventListener('mousedown', (e) => {
+  if (!e.target.closest('#graph-canvas')) return;
+  if (e.target.closest('.graph-node, .graph-edge')) return;
+  graphDrag = { x: e.clientX, y: e.clientY, vx: state.graphView.x, vy: state.graphView.y };
+  const svg = document.querySelector('#graph-canvas svg');
+  if (svg) svg.style.cursor = 'grabbing';
+});
+document.addEventListener('mousemove', (e) => {
+  if (!graphDrag) return;
+  state.graphView = { ...state.graphView,
+                      x: graphDrag.vx + (e.clientX - graphDrag.x),
+                      y: graphDrag.vy + (e.clientY - graphDrag.y) };
+  applyGraphTransform();
+});
+document.addEventListener('mouseup', () => {
+  if (!graphDrag) return;
+  graphDrag = null;
+  const svg = document.querySelector('#graph-canvas svg');
+  if (svg) svg.style.cursor = 'grab';
+});
+document.addEventListener('wheel', (e) => {
+  if (!e.target.closest('#graph-canvas')) return;
+  e.preventDefault();
+  const delta = e.deltaY > 0 ? -0.12 : 0.12;
+  const k = Math.max(0.35, Math.min(2.6, state.graphView.k + delta));
+  state.graphView = { ...state.graphView, k };
+  applyGraphTransform();
+}, { passive: false });
+
+document.addEventListener('keydown', (e) => {
+  if (!state.graphFocus || state.view !== 'memory' || state.memView !== 'graph') return;
+  if (e.key === 'Enter' || e.key === ' ') {
+    const el = document.querySelector(`[data-action="graph-node"][data-node-id="${CSS.escape(state.graphFocus)}"]`);
+    if (el) { e.preventDefault(); renderMemory(); }
+  }
+});
+
 // ---------- 会话操作：重命名 / 删除 / 停止生成 ----------
 
 function openThreadRename(tid) {
@@ -3665,28 +4160,25 @@ async function stopGeneration() {
 
 /* ---------- 会话模型选择器（线程级） ---------- */
 
-function showThreadModelPicker(anchor) {
-  const t = state.threads.find((x) => x.id === state.threadId);
-  const hasOverride = !!(t && t.model_override) || (!state.threadId && !!state.threadModelPref);
+function showGlobalModelPicker(anchor) {
   const groups = (state.providers || []).filter((p) => p.enabled).map((p) => {
     const items = (p.models || []).map((m) => {
-      const sel = t && t.model_override
-        && t.model_override.provider_id === p.id && t.model_override.model_id === m.id;
+      const sel = state.activeModel
+        && state.activeModel.provider_id === p.id && state.activeModel.model_id === m.id;
+      const cap = (state.catalog || []).find((c) =>
+        c.provider_id === p.id && c.id === m.id)?.thinking;
       return `<button class="popover-item picker-item ${sel ? 'active' : ''}"
           data-action="picker-select" data-provider="${esc(p.id)}" data-model="${esc(m.id)}">
         <span class="p-main">${esc(m.name || m.id)}${sel ? ' ✓' : ''}</span>
-        <span class="p-sub">${m.context_window ? `${esc(fmtNum(m.context_window))} ctx` : '上下文未知'} · ${esc(m.id)}</span>
+        <span class="p-sub">${m.context_window ? `${esc(fmtNum(m.context_window))} ctx` : '上下文未知'} · ${esc(m.id)}${cap && cap.supported_levels && cap.supported_levels.length ? ' · 支持思考档位' : ''}</span>
       </button>`;
     }).join('');
     return `<div class="picker-group"><div class="picker-group-name">${esc(p.name)}</div>${items}</div>`;
   }).join('');
   const root = document.getElementById('popover-root');
   root.innerHTML = `<div class="popover picker-pop" role="menu">
-    <button class="popover-item ${hasOverride ? '' : 'active'}" data-action="picker-follow">
-      <span class="p-main">跟随默认回复模型</span>
-      <span class="p-sub">在设置 › 模型与服务中管理默认与角色</span>
-    </button>
-    ${groups || '<div class="popover-item muted">无可用服务商，请先配置</div>'}</div>`;
+    <div class="picker-group"><div class="picker-group-name">全应用当前模型</div>
+      ${groups || '<div class="popover-item muted">无可用服务商，请先配置</div>'}</div></div>`;
   root.classList.remove('hidden');
   const pop = root.firstElementChild;
   const r = anchor.getBoundingClientRect();
@@ -3786,16 +4278,18 @@ function renderSettings() {
         <button class="btn small" data-action="nav" data-view="config">编辑</button>
       </div>`).join('');
     body = `<div class="card"><h3>模型与服务</h3>
-      <div class="settings-row"><span>默认回复模型</span>
+      <div class="settings-row"><span>当前模型（全应用）</span>
         <select data-change="settings-default-model">${modelOptions(activeVal) || '<option value="">未配置</option>'}</select></div>
-      ${roleRows}
+      <div class="settings-row"><span>思考程度</span>
+        <span class="small-text muted">${esc(thinkingLabel().replace('思考 · ', ''))}（聊天输入区可切换，下一轮生效）</span></div>
+      ${roleRows ? `<div class="small-text muted">旧版角色覆盖已保留为兼容配置，执行统一使用当前模型。</div>` : ''}
       <div class="settings-subtitle">服务商</div>
       ${providerRows || '<div class="small-text muted">尚未配置服务商。</div>'}
       <div class="config-actions">
         <button class="btn" data-action="nav" data-view="config">服务商管理</button>
         <button class="btn" data-action="nav" data-view="model">连接诊断</button>
       </div>
-      <p class="small-text muted">会话输入区的选择只作用于当前会话；此处是全局默认与角色覆盖。</p>
+      <p class="small-text muted">聊天、记忆提取、历史重分析与周报生成共用这一当前模型。</p>
     </div>`;
   } else if (section === 'usage') {
     const u = state.usage || { calls: [], model: [] };
@@ -3810,7 +4304,12 @@ function renderSettings() {
         <span class="small-text muted">${esc(c.role || '')} · ${esc(c.provider_id || '')}/${esc(c.model || '')} · ${fmtNum(c.total_tokens || 0)} tok</span></div>`).join('');
     body = `<div class="card"><h3>用量与费用</h3>
       <div class="learning-stats"><span>调用 <strong>${fmtNum(totalCalls)}</strong></span>
-        <span>合计 <strong>${fmtNum(totalTokens)}</strong> tok</span></div>
+        <span>合计 <strong>${fmtNum(totalTokens)}</strong> tok</span>
+        <span>缓存命中率 <strong>${(() => {
+          const hit = (u.day || []).reduce((s, b) => s + (b.cache_hit_tokens || 0), 0);
+          const prompt = (u.day || []).reduce((s, b) => s + (b.cache_prompt_tokens || 0), 0);
+          return prompt ? (hit / prompt * 100).toFixed(1) + '%' : '未报告';
+        })()}</strong></span></div>
       ${modelRows ? `<div class="settings-subtitle">按模型</div>${modelRows}` : ''}
       ${callRows ? `<div class="settings-subtitle">最近调用</div>${callRows}` : '<div class="small-text muted">暂无调用记录。</div>'}
       <div class="config-actions"><button class="btn" data-action="nav" data-view="usage">打开完整计量与单价设置</button></div>
@@ -4045,7 +4544,58 @@ const actions = {
   'mem-edit-submit': () => submitMemoryEdit(),
   'mem-edit-reload': () => reloadLatestForEdit(),
   'mem-archive': (el) => archiveMemory(Number(el.dataset.itemId)),
-  'mem-refresh': () => loadMemories().catch(handleApiError),
+  'mem-refresh': () => {
+    if (state.view === 'memory' && state.memView === 'graph') loadMemoryGraph();
+    else loadMemories().catch(handleApiError);
+  },
+  'mem-view': (el) => {
+    state.memView = el.dataset.view;
+    if (state.memView === 'graph') loadMemoryGraph();
+    else renderMemory();
+  },
+  'mem-scope': (el) => {
+    state.memScope = el.dataset.scope;
+    state.graphFocus = null;
+    loadMemoryGraph();
+  },
+  'graph-kind': (el) => { state.graphKind = el.dataset.kind; loadMemoryGraph(); },
+  'graph-status': (el) => { state.graphStatus = el.dataset.status; loadMemoryGraph(); },
+  'graph-refresh': () => loadMemoryGraph(),
+  'graph-fit': () => { state.graphView = { x: 0, y: 0, k: 1 }; renderMemory(); },
+  'graph-zoom': (el) => {
+    const k = Math.max(0.4, Math.min(2.4,
+      state.graphView.k + Number(el.dataset.delta)));
+    state.graphView = { ...state.graphView, k };
+    renderMemory();
+  },
+  'graph-node': (el) => {
+    state.graphFocus = el.dataset.nodeId;
+    renderMemory();
+  },
+  'graph-clear-focus': () => { state.graphFocus = null; renderMemory(); },
+  'graph-edge': (el) => {
+    const edge = (state.graph?.edges || []).find((e) => e.id === el.dataset.edgeId);
+    if (!edge) return;
+    if (edge.type === 'manual') {
+      pushModal('手动关联', `<p>${esc(edge.note || '无备注')}</p>`,
+        `<button class="btn" data-action="modal-close">关闭</button>
+         <button class="btn danger" data-action="graph-relation-remove" data-relation-id="${esc(edge.relation_id)}">移除关联</button>`);
+    } else {
+      toast(`系统关联：${edge.label || edge.type}`, 'info');
+    }
+  },
+  'graph-add-relation': () => openGraphRelationModal(),
+  'graph-relation-submit': () => submitGraphRelation(),
+  'graph-relation-remove': (el) => removeGraphRelation(Number(el.dataset.relationId)),
+  'graph-locate': (el) => {
+    closeAllModals();
+    const type = el.dataset.type;
+    state.memScope = el.dataset.scope === 'personal' ? 'personal' : 'project';
+    state.memView = 'graph';
+    state.graphFocus = `${type}:${el.dataset.id}`;
+    switchView('memory');
+    loadMemoryGraph();
+  },
   'mem-filter': (el) => {
     state.memFilter = el.dataset.filter;
     if (state.memFilter === 'archived' && !state.memoriesArchived) loadArchivedMemories();
@@ -4066,6 +4616,17 @@ const actions = {
   'report-open-file': () => openReportFile(),
   'report-show-folder': () => showReportInFolder(),
   'report-refresh': () => loadRuns().catch(handleApiError),
+  'run-more': (el) => showPopover(el, [
+    { label: '重命名运行', action: 'run-rename', data: { id: el.dataset.runId }, icon: icon('doc', 14) },
+    { label: '编辑报告正文', action: 'run-edit', data: { id: el.dataset.runId }, icon: '✎' },
+    { label: '删除运行', action: 'run-delete', data: { id: el.dataset.runId }, icon: icon('x', 14) },
+  ]),
+  'run-rename': (el) => openRunRename(Number(el.dataset.id)),
+  'run-rename-submit': () => submitRunRename(),
+  'run-edit': (el) => openRunEdit(Number(el.dataset.id)),
+  'run-edit-submit': () => submitRunEdit(),
+  'run-delete': (el) => confirmDeleteRun(Number(el.dataset.id)),
+  'run-delete-confirm': () => doDeleteRun(),
   'model-check': () => runModelCheck(),
   'model-refresh': () => { loadModelStatus().catch(handleApiError); loadProviders(); },
   'more-menu': (el) => showPopover(el, [
@@ -4135,10 +4696,28 @@ const actions = {
   'learning-all': () => startLearning('all'),
   'learning-retry': (el) => retryLearning(Number(el.dataset.id)),
   'onboarding-settings': () => { state.onboardingDismissed = true; switchView('settings'); },
-  'picker-open': (el) => showThreadModelPicker(el),
-  'picker-follow': () => saveThreadModel(null),
-  'picker-select': (el) => saveThreadModel({ provider_id: el.dataset.provider, model_id: el.dataset.model }),
-  'provider-new': () => openProviderForm(null),
+  'picker-open': (el) => showGlobalModelPicker(el),
+  'thinking-open': (el) => showThinkingPicker(el),
+  'thinking-select': (el) => { setThinking(el.dataset.level); closePopover(); },
+  'picker-select': (el) => { closePopover(); chooseGlobalModel(el.dataset.provider, el.dataset.model); },
+  'provider-new': () => openProviderVendorPicker(),
+  'vendor-pick': (el) => {
+    const tpl = el.dataset.template;
+    openProviderForm(null);
+    const t = (state.templates || {})[tpl];
+    if (tpl === 'custom') {
+      state.providerForm.template = '';
+      state.providerForm.name = '自定义兼容服务';
+      state.providerForm.base_url = '';
+      state.providerForm.models = [{ id: '', name: '', context_window: null }];
+    } else if (t) {
+      state.providerForm.template = tpl;
+      state.providerForm.name = t.name;
+      state.providerForm.base_url = t.base_url;
+      state.providerForm.models = (t.models || []).map((id) => ({ id, name: '', context_window: null }));
+    }
+    renderConfig();
+  },
   'provider-edit': (el) => openProviderForm((state.providers || []).find((p) => p.id === el.dataset.id)),
   'provider-save': () => saveProvider(),
   'provider-cancel': () => { state.providerForm = null; renderConfig(); },
@@ -4258,6 +4837,15 @@ document.addEventListener('input', (e) => {
     renderMemory();
     const el = document.getElementById('mem-query');
     if (el) { el.focus(); el.setSelectionRange(pos, pos); }
+  } else if (e.target.id === 'graph-query') {
+    state.graphQuery = e.target.value;
+    const pos = e.target.selectionStart;
+    clearTimeout(graphSearchTimer);
+    graphSearchTimer = setTimeout(() => {
+      loadMemoryGraph();
+      const el = document.getElementById('graph-query');
+      if (el) { el.focus(); el.setSelectionRange(pos, pos); }
+    }, 300);
   } else if (e.target.dataset && e.target.dataset.modelField) {
     readProviderForm(); // 同步模型行输入到表单状态（不重渲染，保持焦点）
   }
@@ -4380,6 +4968,7 @@ async function init() {
   applyResponsive();
   restoreDrafts();
   loadPrefs();
+  loadThinking();
   applyPrefs();
   if (BRIDGE && BRIDGE.getPreferences) {
     BRIDGE.getPreferences().then((p) => {
@@ -4402,6 +4991,7 @@ async function init() {
   loadModelStatus().catch(() => {});
   loadModelConfig();
   loadProviders();
+  loadCatalog();
   loadSettings().then(() => { if (state.view === 'settings') renderSettings(); });
   loadReview();
   loadRunningReports();

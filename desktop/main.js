@@ -460,7 +460,33 @@ function setupScreenshotHook(win) {
     win.webContents.executeJavaScript("document.body.classList.add('continuum-capture')", true)
       .catch(() => {});
     setTimeout(async () => {
+      const recordDir = process.env.CONTINUUM_RECORD_DIR;
+      let recording = false;
+      let frameIndex = 0;
+      const recordLoop = async () => {
+        if (recordDir) {
+          fs.mkdirSync(recordDir, { recursive: true });
+        }
+        while (recording) {
+          try {
+            const image = await win.webContents.capturePage();
+            const png = image.toPNG();
+            if (png && png.length > 1000) {
+              fs.writeFileSync(
+                path.join(recordDir, `f-${String(frameIndex).padStart(5, '0')}.png`), png);
+              frameIndex += 1;
+            }
+          } catch (err) {
+            console.error('record frame failed:', err.message);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 180));
+        }
+      };
       if (evalJs) {
+        if (recordDir) {
+          recording = true;
+          recordLoop();
+        }
         try {
           const value = await win.webContents.executeJavaScript(evalJs, true);
           if (evalResultPath) writeJsonFile(evalResultPath, value);
@@ -468,6 +494,10 @@ function setupScreenshotHook(win) {
           console.error('CONTINUUM_EVAL_JS failed:', err.message);
         }
         await new Promise((resolve) => setTimeout(resolve, evalDelay));
+        if (recordDir) {
+          recording = false;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
       }
       await capture(shotPath);
       if (themeSwitch && shot2Path) {

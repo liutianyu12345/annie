@@ -9,7 +9,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
-from . import analysis, memory_service as ms, profile, review
+from . import analysis, graph, memory_service as ms, profile, review
 from .agents import run_chat
 from .errors import ServiceError
 from .schemas import ChatRequest, MemoryPatch, ProjectCreate
@@ -32,6 +32,18 @@ ENUMS = {
 }
 BOOL_FIELDS = ("follow_new_replies", "restore_last_session", "show_usage",
                "auto_learn", "use_profile")
+
+
+def _resolve_thinking_level(request: Request, requested: str | None) -> str | None:
+    eff = request.app.state.registry.effective()
+    cap = eff.get("thinking") or {}
+    levels = cap.get("supported_levels") or []
+    if requested:
+        if requested not in levels:
+            raise ServiceError("thinking_unsupported",
+                               "当前模型不支持所选思考档位，请重新选择", 400)
+        return requested
+    return cap.get("default") if levels else None
 
 
 def _conn(request: Request):
@@ -62,6 +74,7 @@ def _turn_public(turn: dict) -> dict:
             "request_id": turn["request_id"], "reply_message_id": turn["reply_message_id"],
             "event_id": turn["event_id"], "status": turn["status"],
             "attempt_id": turn.get("attempt_id"), "stop_reason": turn.get("stop_reason"),
+            "thinking_level": turn.get("thinking_level"),
             "receipts": ms.jloads(turn.get("receipts_json")) or [],
             "usage": None, "created_at": turn["created_at"], "updated_at": turn["updated_at"]}
 
@@ -193,7 +206,7 @@ async def _run_turn(app, thread_id: int, turn_id: int, attempt_id: str):
     conn = app.state.conn
     bus = app.state.bus
     key = f"thread-{thread_id}"
-    turn = conn.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone()
+    turn = dict(conn.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone() or {})
     if not turn:
         return
     ev = ms.get_event(conn, turn["event_id"])
@@ -217,7 +230,9 @@ async def _run_turn(app, thread_id: int, turn_id: int, attempt_id: str):
                              reply_client=client,
                              on_delta=on_delta if streaming else None,
                              meta={"role": "reply", "turn_id": turn_id,
-                                   "thread_id": thread_id})
+                                   "thread_id": thread_id,
+                                   "thinking_level": turn.get("thinking_level")},
+                             thinking_level=turn.get("thinking_level"))
     except asyncio.CancelledError:
         _persist_stopped(conn, turn_id, thread_id, active.get("partial", ""))
         bus.publish(key, {"type": "stopped", "turn_id": turn_id,
@@ -289,6 +304,7 @@ async def post_message(request: Request, thread_id: int, body: ChatRequest):
         if e.code == "model_invalid":
             raise
         raise
+    thinking_level = _resolve_thinking_level(request, body.thinking_level)
     recv = ms.receive_chat(conn, thread_id, body.content, body.request_id,
                            body.reply_to_event_id)
     ev = recv["event"]
@@ -314,15 +330,15 @@ async def post_message(request: Request, thread_id: int, body: ChatRequest):
         attempt_id = existing["attempt_id"] or str(uuid.uuid4())
         conn.execute(
             """UPDATE turns SET attempt_id=?, status='judging', stop_reason=NULL,
-                   updated_at=? WHERE id=?""",
-            (attempt_id, ms.now_ms(), turn_id))
+                   thinking_level=?, updated_at=? WHERE id=?""",
+            (attempt_id, thinking_level, ms.now_ms(), turn_id))
     else:
         attempt_id = str(uuid.uuid4())
         cur = conn.execute(
             """INSERT INTO turns(thread_id, request_id, event_id, status, attempt_id,
-                   created_at, updated_at) VALUES(?,?,?,?,?,?,?)""",
+                   thinking_level, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)""",
             (thread_id, body.request_id, ev["id"], "judging", attempt_id,
-             ms.now_ms(), ms.now_ms()))
+             thinking_level, ms.now_ms(), ms.now_ms()))
         turn_id = cur.lastrowid
     in_flight = app.state.turn_tasks.get(turn_id)
     if in_flight is not None and not in_flight.done():
@@ -620,6 +636,31 @@ def patch_profile(request: Request, claim_id: int, body: dict):
 
 
 # ---------- 记忆学习 / 重新分析 ----------
+
+@router.get("/api/memory/graph")
+def memory_graph(request: Request, scope: str = "project", project_id: int | None = None,
+                 q: str = "", kind: str | None = None, status: str = "active",
+                 focus: str | None = None, expand: bool = False, limit: int = 120):
+    return graph.build_graph(_conn(request), scope=scope, project_id=project_id,
+                             q=q, kind=kind, status=status, focus=focus,
+                             expand=expand, limit=limit)
+
+
+@router.post("/api/memory/relations", status_code=201)
+def add_memory_relation(request: Request, body: dict | None = None):
+    body = body or {}
+    return graph.create_relation(
+        _conn(request), scope=body.get("scope", "project"),
+        project_id=body.get("project_id"),
+        left=body.get("left") or {}, right=body.get("right") or {},
+        note=body.get("note", ""), request_id=body.get("request_id"))
+
+
+@router.delete("/api/memory/relations/{relation_id}", status_code=204)
+def delete_memory_relation(request: Request, relation_id: int):
+    graph.remove_relation(_conn(request), relation_id)
+    return JSONResponse(status_code=204, content=None)
+
 
 @router.get("/api/memory/analysis")
 def get_analysis(request: Request, project_id: int | None = None, scope: str = "project"):

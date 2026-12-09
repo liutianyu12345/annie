@@ -444,6 +444,51 @@ async def get_run_file(request: Request, run_id: int):
     return {"path": run["result_path"], "markdown": await asyncio.to_thread(_read)}
 
 
+@router.patch("/api/runs/{run_id}")
+async def patch_run(request: Request, run_id: int, body: dict | None = None):
+    m = _mgr(request)
+    run = m.get_run(run_id)
+    title = (body or {}).get("title")
+    if title is not None:
+        title = str(title).strip()[:120] or None
+        m.conn.execute("UPDATE report_runs SET title=?, updated_at=? WHERE id=?",
+                       (title, ms.now_ms(), run_id))
+    return m.get_run(run_id)
+
+
+@router.delete("/api/runs/{run_id}", status_code=204)
+async def delete_run(request: Request, run_id: int):
+    m = _mgr(request)
+    run = m.get_run(run_id)
+    path = run.get("result_path")
+    m.conn.execute("DELETE FROM report_runs WHERE id=?", (run_id,))
+    if path:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return JSONResponse(status_code=204, content=None)
+
+
+@router.patch("/api/runs/{run_id}/file")
+async def edit_run_file(request: Request, run_id: int, body: dict | None = None):
+    m = _mgr(request)
+    run = m.get_run(run_id)
+    if not run.get("result_path") or not Path(run["result_path"]).is_file():
+        raise ServiceError("not_found", "报告文件不存在", 404)
+    markdown = (body or {}).get("markdown")
+    if not isinstance(markdown, str) or not markdown.strip():
+        raise ServiceError("validation_error", "报告内容不能为空")
+
+    def _write():
+        Path(run["result_path"]).write_text(markdown, encoding="utf-8")
+
+    await asyncio.to_thread(_write)
+    m.conn.execute("UPDATE report_runs SET updated_at=? WHERE id=?",
+                   (ms.now_ms(), run_id))
+    return {"path": run["result_path"], "markdown": markdown}
+
+
 @router.get("/api/runs/{run_id}/events")
 async def run_events(request: Request, run_id: int):
     m = _mgr(request)

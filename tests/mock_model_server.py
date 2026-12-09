@@ -23,6 +23,22 @@ RATE_COUNT: dict[str, int] = {}
 EXTRACTION_COUNT: dict[str, int] = {}
 
 
+def extract_payload(messages):
+    """新版聊天消息为多条 system + 历史 + 最后一条 user JSON；取最后可解析的 user JSON。"""
+    for m in reversed(messages):
+        if m.get("role") != "user":
+            continue
+        try:
+            data = json.loads(m.get("content") or "")
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            continue
+    last_user = next((m.get("content") or "" for m in reversed(messages)
+                      if m.get("role") == "user"), "")
+    return {"user_message": last_user}
+
+
 def chat_response(payload: dict) -> dict:
     """judge 路径的结构化输出。"""
     msg = payload.get("user_message", "")
@@ -111,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
             out = {"__text": "OK"}
         else:
             system = messages[0]["content"]
-            user = json.loads(messages[1]["content"])
+            user = extract_payload(messages)
             if "记忆 judge" in system:
                 out = chat_response(user)
             elif "pool" in user and "sections" in user:
@@ -129,7 +145,10 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         out = {"__text": "已记录限流演示任务。"}
                 else:
-                    out = {"__text": "收到。"}
+                    if "学习 Python" in msg:
+                        out = {"__text": "Python 挺适合边学边写。你现在在学哪一块？我可以按你的进度给个小练习。"}
+                    else:
+                        out = {"__text": "收到。"}
         status = out.pop("__status", 200)
         content = out.pop("__text", None)
         if content is None:
@@ -153,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
         import time as _time
         user_msg = ""
         try:
-            payload = json.loads(req["messages"][1]["content"])
+            payload = extract_payload(req["messages"])
             user_msg = payload.get("user_message", "")
         except Exception:
             pass

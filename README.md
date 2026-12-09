@@ -7,7 +7,7 @@
 <p align="center"><i>跨会话接续项目进度，让每一次更新都有来源</i></p>
 
 <p align="center">
-  <a href="#"><img src="https://img.shields.io/badge/source-0.2.2-brightgreen" alt="source 0.2.2"></a>
+  <a href="#"><img src="https://img.shields.io/badge/source-0.2.3-brightgreen" alt="source 0.2.3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-orange" alt="license MIT"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="python 3.11+"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/electron-33-9cf" alt="electron 33"></a>
@@ -24,10 +24,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/liutianyu12345/annie/releases/tag/v0.2.2"><b>下载 ANNIE 0.2.2 安装包（Windows x64 · 内置后端）</b></a> ·
+  <a href="https://github.com/liutianyu12345/annie/releases/tag/v0.2.3"><b>下载 ANNIE 0.2.3 安装包（Windows x64 · 内置后端）</b></a> ·
   <a href="docs/打包说明.md">自行构建</a> ·
   <a href="#快速开始">源码运行</a> ·
-  <a href="CHANGELOG.md#022---2026-12-09">0.2.2 发布说明</a> ·
+  <a href="CHANGELOG.md#023---2026-12-09">0.2.3 发布说明</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 

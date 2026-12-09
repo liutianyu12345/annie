@@ -278,6 +278,14 @@ const state = {
   settingsLoaded: false,
   learning: null,
   threadMenuOpen: null,
+  searchResults: null,
+  searchLoading: false,
+  searchError: '',
+  memFilter: 'project',
+  memQuery: '',
+  memoriesArchived: null,
+  memAdd: { scope: 'project', kind: 'task', dimension: 'preference' },
+  reportFocusRef: null,
 };
 
 /* 待处理请求保留原输入，供重试或与后端记录对账。 */
@@ -732,7 +740,53 @@ async function createThread() {
 async function loadMemories() {
   if (!state.projectId) { state.memories = null; renderMemory(); return; }
   state.memories = await api(`/api/projects/${state.projectId}/memories?include_archived=false`);
+  state.memoriesArchived = null;
   renderMemory();
+}
+
+async function loadArchivedMemories() {
+  if (!state.projectId) return;
+  try {
+    state.memoriesArchived = await api(`/api/projects/${state.projectId}/memories?include_archived=true`);
+  } catch (err) { handleApiError(err); return; }
+  if (state.view === 'memory') renderMemory();
+}
+
+async function submitAddMemory() {
+  const a = state.memAdd || {};
+  if (!state.projectId) { toast('请先选择项目', 'error'); return; }
+  const val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+  try {
+    if (a.scope === 'personal') {
+      const text = val('mem-add-text');
+      if (!text) { toast('请填写画像内容', 'error'); return; }
+      await api('/api/profile', { method: 'POST', body: {
+        dimension: a.dimension || 'preference', text, scope: 'personal' } });
+      await loadProfile();
+      toast('已添加个人画像', 'success');
+    } else if (a.kind === 'task') {
+      const title = val('mem-add-title');
+      if (!title) { toast('请填写任务标题', 'error'); return; }
+      await api(`/api/projects/${state.projectId}/memories`, { method: 'POST', body: {
+        kind: 'task', value: { title, status: val('mem-add-status') || 'todo' } } });
+      toast('已添加任务记忆', 'success');
+    } else if (a.kind === 'decision') {
+      const text = val('mem-add-text');
+      if (!text) { toast('请填写决定内容', 'error'); return; }
+      const reason = val('mem-add-reason');
+      await api(`/api/projects/${state.projectId}/memories`, { method: 'POST', body: {
+        kind: 'decision', value: { text, ...(reason ? { reason } : {}) } } });
+      toast('已添加决定记忆', 'success');
+    } else {
+      const sections = val('mem-add-sections').split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      if (!sections.length) { toast('请填写至少一个栏目', 'error'); return; }
+      await api(`/api/projects/${state.projectId}/memories`, { method: 'POST', body: {
+        kind: 'report_preference', value: { sections } } });
+      toast('已添加周报偏好', 'success');
+    }
+    state.memories = null;
+    await loadMemories();
+  } catch (err) { handleApiError(err); }
 }
 
 async function loadRuns() {
@@ -1457,6 +1511,8 @@ function switchView(view) {
   if (view === 'settings') {
     loadSettings();
     loadProviders();
+    loadUsage().then(() => { if (state.view === 'settings') renderSettings(); });
+    loadMemories().catch(() => {});
   }
 }
 
@@ -1664,28 +1720,64 @@ async function openReceipt(turnId, index) {
     </div>`, '<button class="btn" data-action="modal-close">关闭</button>');
 }
 
-/* ---------- 搜索（项目名/会话标题/预览） ---------- */
-function renderSearchResults() {
-  const q = state.wsSearch.trim().toLowerCase();
-  if (!q) return '';
-  const rows = [];
-  for (const p of state.projects) {
-    if (p.name.toLowerCase().includes(q)) {
-      rows.push(`<button class="search-item" data-action="search-open-project" data-id="${esc(p.id)}">
-        ${icon('folder', 13)}<span>${esc(p.name)}</span><span class="small-text muted">项目</span></button>`);
-    }
-    if (p.id !== state.projectId) continue;
-    for (const t of state.threads) {
-      const title = t.title || t.preview || '';
-      if (p.name.toLowerCase().includes(q) || title.toLowerCase().includes(q)) {
-        rows.push(`<button class="search-item" data-action="search-open-thread" data-id="${esc(t.id)}">
-          ${icon('doc', 13)}<span>${esc(title || `会话 #${t.id}`)}</span>
-          <span class="small-text muted">${esc(p.name)}</span></button>`);
-      }
-    }
+function highlightText(text, q) {
+  const e = esc(text || '');
+  const needle = (q || '').trim();
+  if (!needle) return e;
+  const re = new RegExp('(' + needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'ig');
+  return e.replace(re, '<mark>$1</mark>');
+}
+
+async function runSearch(q) {
+  q = (q || '').trim();
+  if (!q) {
+    state.searchResults = null; state.searchLoading = false; state.searchError = '';
+    renderSidebar();
+    return;
   }
-  return rows.length ? `<div class="search-results">${rows.join('')}</div>`
-    : '<div class="search-results"><div class="tree-empty">没有匹配的项目或会话</div></div>';
+  state.searchLoading = true; state.searchError = '';
+  renderSidebar();
+  try {
+    state.searchResults = await api(`/api/search?q=${encodeURIComponent(q)}&limit=20`);
+  } catch (err) {
+    state.searchResults = null;
+    state.searchError = err.message || '搜索失败';
+  } finally {
+    state.searchLoading = false;
+    if (state.wsSearch.trim() === q) renderSidebar();
+  }
+}
+
+let searchTimer = null;
+function scheduleSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => runSearch(state.wsSearch), 220);
+}
+
+/* ---------- 搜索（项目名/会话标题/预览，跨项目，命中高亮） ---------- */
+function renderSearchResults() {
+  const q = state.wsSearch.trim();
+  if (!q) return '';
+  if (state.searchLoading) return '<div class="search-results"><div class="tree-empty">正在搜索…</div></div>';
+  if (state.searchError) return `<div class="search-results"><div class="tree-empty">搜索失败：${esc(state.searchError)}<br><button class="btn small" data-action="ws-search-toggle">重试</button></div></div>`;
+  const res = state.searchResults;
+  if (!res) return '';
+  const projects = res.projects || [];
+  const threads = res.threads || [];
+  if (!projects.length && !threads.length) {
+    return '<div class="search-results"><div class="tree-empty">没有匹配的项目或会话</div></div>';
+  }
+  const pHtml = projects.map((p) => `<button class="search-item" data-action="search-open-project" data-id="${esc(p.id)}">
+      ${icon('folder', 13)}<span>${highlightText(p.name, q)}</span><span class="small-text muted">项目</span></button>`).join('');
+  const tHtml = threads.map((t) => `<button class="search-item" data-action="search-open-thread-result"
+      data-thread="${esc(t.id)}" data-project="${esc(t.project_id)}">
+      ${icon('doc', 13)}<span class="search-main"><span class="search-title">${highlightText(t.title || t.preview || `会话 #${t.id}`, q)}</span>
+      <span class="search-snippet">${highlightText(t.snippet || '', q)}</span></span>
+      <span class="small-text muted">${highlightText(t.project_name, q)}</span></button>`).join('');
+  return `<div class="search-results">
+    ${pHtml ? `<div class="search-group">项目</div>${pHtml}` : ''}
+    ${tHtml ? `<div class="search-group">会话</div>${tHtml}` : ''}
+  </div>`;
 }
 
 function clarifyCount() {
@@ -2140,21 +2232,98 @@ function renderMemory() {
   const p = currentProject();
   if (!p) { root.innerHTML = '<div class="empty-tip">请先在左侧工作区添加项目。</div>'; return; }
   const head = `<div class="page-head"><h2>项目记忆</h2><span class="muted">当前项目：${esc(p.name)}</span>
-    <span class="spacer"></span><button class="btn small" data-action="mem-refresh">刷新</button></div>
-    <div class="mem-tabs" role="tablist">
-      <button class="tab ${state.memTab === 'items' ? 'active' : ''}" data-action="mem-tab" data-tab="items" role="tab" aria-selected="${state.memTab === 'items'}">记忆</button>
-      <button class="tab ${state.memTab === 'review' ? 'active' : ''}" data-action="mem-tab" data-tab="review" role="tab" aria-selected="${state.memTab === 'review'}">待审${state.reviewPending ? `<span class="tab-count">${state.reviewPending}</span>` : ''}</button>
-      <button class="tab ${state.memTab === 'profile' ? 'active' : ''}" data-action="mem-tab" data-tab="profile" role="tab" aria-selected="${state.memTab === 'profile'}">画像</button>
-    </div>`;
-  const body = state.memTab === 'review' ? renderReviewTab()
-    : state.memTab === 'profile' ? renderProfileTab()
-      : reviewSuggestionsHtml() + renderMemoryItems();
-  root.innerHTML = head + `<div class="page-scroll"><div class="page-col">${learningHtml()}${body}</div></div>`;
+    <span class="spacer"></span>
+    <button class="btn small" data-action="mem-add-focus">添加记忆</button>
+    <button class="btn small" data-action="mem-refresh">刷新</button></div>`;
+  root.innerHTML = head + `<div class="page-scroll"><div class="page-col memory-sections">
+    ${learningHtml()}
+    ${reviewSuggestionsHtml()}
+    ${profileSectionHtml()}
+    ${savedMemorySectionHtml()}
+    ${addMemorySectionHtml()}
+  </div></div>`;
+}
+
+function profileSectionHtml() {
+  return `<div class="card mem-section" id="mem-profile">
+    <div class="mem-title" style="justify-content:space-between">
+      <h3 style="margin:0;font-size:14px">用户画像 · ${state.profileClaims.length}</h3>
+      <span class="small-text muted">跨会话偏好/习惯/目标/事实</span>
+    </div>
+    ${renderProfileTab()}
+  </div>`;
+}
+
+function savedMemorySectionHtml() {
+  const filters = [['project', '本项目记录'], ['personal', '个人画像'],
+                   ['active', '有效'], ['archived', '已归档']];
+  return `<div class="card mem-section" id="mem-saved">
+    <div class="mem-title" style="justify-content:space-between">
+      <h3 style="margin:0;font-size:14px">已保存记忆</h3>
+      <span class="small-text muted">按更新时间倒序</span>
+    </div>
+    <div class="mem-filters">
+      ${filters.map(([k, label]) => `<button class="chip ${state.memFilter === k ? 'active' : ''}"
+        data-action="mem-filter" data-filter="${k}">${label}</button>`).join('')}
+      <input type="text" id="mem-query" class="mem-search" placeholder="搜索记忆标题或内容"
+        value="${esc(state.memQuery)}">
+    </div>
+    ${renderMemoryItems()}
+  </div>`;
+}
+
+function addMemorySectionHtml() {
+  const a = state.memAdd || { scope: 'project', kind: 'task', dimension: 'preference' };
+  const kinds = [['task', '任务'], ['decision', '决定'], ['report_preference', '周报偏好']];
+  const dims = [['preference', '偏好'], ['habit', '习惯'], ['goal', '目标'],
+                ['fact', '事实'], ['experience', '经历']];
+  let fields = '';
+  if (a.scope === 'project') {
+    if (a.kind === 'task') {
+      fields = `<label class="field"><span>任务标题</span><input type="text" id="mem-add-title" placeholder="例如：接入导出"></label>
+        <label class="field"><span>状态</span><select id="mem-add-status">
+          <option value="todo">待办</option><option value="doing">进行中</option>
+          <option value="blocked">阻塞</option><option value="done">已完成</option>
+          <option value="cancelled">已取消</option></select></label>`;
+    } else if (a.kind === 'decision') {
+      fields = `<label class="field"><span>决定内容</span><input type="text" id="mem-add-text" placeholder="例如：用 SQLite 保存配置"></label>
+        <label class="field"><span>理由（可空）</span><input type="text" id="mem-add-reason"></label>`;
+    } else {
+      fields = `<label class="field"><span>栏目（逗号分隔）</span>
+        <input type="text" id="mem-add-sections" value="已完成, 阻塞, 下一步"></label>`;
+    }
+  } else {
+    fields = `<label class="field"><span>内容</span><input type="text" id="mem-add-text" placeholder="例如：习惯用表格看对比"></label>`;
+  }
+  return `<div class="card mem-section" id="mem-add">
+    <div class="mem-title" style="justify-content:space-between">
+      <h3 style="margin:0;font-size:14px">添加记忆</h3>
+      <span class="small-text muted">面板添加会记录来源；个人画像的强化仍来自真实会话</span>
+    </div>
+    <div class="settings-row"><span>作用范围</span>
+      <button class="btn small ${a.scope === 'project' ? 'primary' : ''}" data-action="mem-add-scope" data-scope="project">本项目</button>
+      <button class="btn small ${a.scope === 'personal' ? 'primary' : ''}" data-action="mem-add-scope" data-scope="personal">个人跨会话</button>
+    </div>
+    ${a.scope === 'project' ? `<div class="settings-row"><span>类型</span>
+      ${kinds.map(([k, l]) => `<button class="btn small ${a.kind === k ? 'primary' : ''}"
+        data-action="mem-add-kind" data-kind="${k}">${l}</button>`).join('')}</div>`
+      : `<div class="settings-row"><span>画像类别</span>
+      ${dims.map(([k, l]) => `<button class="btn small ${a.dimension === k ? 'primary' : ''}"
+        data-action="mem-add-dimension" data-dimension="${k}">${l}</button>`).join('')}</div>`}
+    <div class="form-grid">${fields}</div>
+    <div class="config-actions"><button class="btn primary" data-action="mem-add-submit">保存记忆</button></div>
+  </div>`;
 }
 
 function reviewSuggestionsHtml() {
-  if (!state.reviewItems.length) return '';
-  const cards = state.reviewItems.slice(0, 5).map((it) => {
+  if (!state.reviewItems.length) {
+    return `<div class="card review-section">
+      <div class="mem-title" style="justify-content:space-between">
+        <h3 style="margin:0;font-size:14px">待审核建议</h3><span class="small-text muted">0</span></div>
+      <div class="empty-tip small-text">暂无待审核建议。低置信、敏感或全人工审核模式下的候选会出现在这里。</div>
+    </div>`;
+  }
+  const cards = state.reviewItems.map((it) => {
     const pl = it.payload || {};
     const isProfile = pl.type === 'profile';
     const quotes = (it.evidence || []).slice(0, 1).map((e) =>
@@ -2172,12 +2341,11 @@ function reviewSuggestionsHtml() {
       </div>
     </div>`;
   }).join('');
-  const more = state.reviewItems.length > 5
-    ? `<div class="small-text muted" style="margin-top:6px">还有 ${state.reviewItems.length - 5} 条，见「待审」标签。</div>` : '';
+  const more = '';
   return `<div class="card review-section">
     <div class="mem-title" style="justify-content:space-between">
       <h3 style="margin:0;font-size:14px">待审核建议 · ${state.reviewItems.length}</h3>
-      <button class="btn small" data-action="mem-review-all">查看全部</button>
+      <span class="small-text muted">批准后立即写入</span>
     </div>
     <p class="small-text muted" style="margin:6px 0 10px">低置信、敏感或全人工模式下的候选需要你确认后才会写入；批准会复用原话与来源。</p>
     ${cards}${more}
@@ -2216,9 +2384,18 @@ function learningHtml() {
 
 function renderMemoryItems() {
   if (!state.memories) return '<div class="empty-tip">正在加载记忆…</div>';
-  const { items, personal_report_preference: personal, effective_report_preference: effective } = state.memories;
+  const { personal_report_preference: personal, effective_report_preference: effective } = state.memories;
   const prefScope = effective ? (effective.project_id == null ? '个人默认' : '项目设置') : '默认栏目';
   const prefSummary = effective ? valueSummary('report_preference', effective.value) : '已完成、阻塞、下一步（系统默认）';
+  let items = state.memFilter === 'archived'
+    ? ((state.memoriesArchived && state.memoriesArchived.items) || [])
+    : (state.memories.items || []);
+  if (state.memFilter === 'personal') items = [];
+  const q = state.memQuery.trim().toLowerCase();
+  if (q) {
+    items = items.filter((it) => valueSummary(it.kind, it.value).toLowerCase().includes(q)
+      || (KIND_ZH[it.kind] || '').toLowerCase().includes(q));
+  }
   const personalHtml = personal
     ? `<div class="mem-summary">${esc(valueSummary('report_preference', personal.value))}</div>
        <div class="mem-meta">v${esc(personal.version)} · 更新于 ${esc(fmtTime(personal.valid_from))}</div>
@@ -2227,12 +2404,13 @@ function renderMemoryItems() {
          <button class="btn small" data-action="mem-history" data-item-id="${esc(personal.id)}">历史</button>
          <button class="btn small" data-action="mem-source" data-item-id="${esc(personal.id)}">来源</button>
        </div>`
-    : '<div class="small-text muted">暂无个人默认偏好。在聊天中说「所有项目的周报以后按……写」即可创建。</div>';
+    : '<div class="small-text muted">暂无个人默认偏好。可在「添加记忆」或设置页的周报与导出中创建。</div>';
   const rows = items.map((it) => `
     <div class="card mem-item">
       <div class="mem-main">
         <div class="mem-title">${kindBadge(it.kind)}
           ${it.kind === 'focus' && it.value.task_id == null ? '<span class="badge gray">未设置</span>' : ''}
+          ${it.is_archived ? '<span class="badge gray">已归档</span>' : ''}
           <span class="badge gray">v${esc(it.version)}</span></div>
         <div class="mem-summary">${esc(valueSummary(it.kind, it.value))}</div>
         <div class="mem-meta">更新于 ${esc(fmtTime(it.valid_from))} · 来源：${it.source && it.source.source === 'chat' ? '聊天' : '面板编辑'}</div>
@@ -2241,9 +2419,14 @@ function renderMemoryItems() {
         <button class="btn small" data-action="mem-source" data-item-id="${esc(it.id)}">查看来源</button>
         <button class="btn small" data-action="mem-history" data-item-id="${esc(it.id)}">历史</button>
         <button class="btn small" data-action="mem-edit" data-item-id="${esc(it.id)}">编辑</button>
-        <button class="btn small danger" data-action="mem-archive" data-item-id="${esc(it.id)}">归档</button>
+        ${it.is_archived ? '' : `<button class="btn small danger" data-action="mem-archive" data-item-id="${esc(it.id)}">归档</button>`}
       </div>
     </div>`).join('');
+  const rowsEmpty = state.memFilter === 'archived'
+    ? '<div class="empty-tip">暂无已归档记忆。</div>'
+    : state.memFilter === 'personal'
+      ? '<div class="empty-tip small-text">个人画像见上方「用户画像」区；此处展示个人周报偏好。</div>'
+      : '<div class="empty-tip">暂无有效记忆。在聊天中告诉助手任务、决定或周报偏好即可自动记录。</div>';
   return `
       <div class="pref-row">
         <div class="card pref-card">
@@ -2255,7 +2438,7 @@ function renderMemoryItems() {
           ${personalHtml}
         </div>
       </div>
-      <div class="mem-list">${rows || '<div class="empty-tip">暂无有效记忆。在聊天中告诉助手任务、决定或周报偏好即可自动记录。</div>'}</div>`;
+      <div class="mem-list">${rows || rowsEmpty}</div>`;
 }
 
 // ---------- 待审队列 ----------
@@ -2511,6 +2694,13 @@ function renderReport() {
         <div class="card run-detail">${renderRunDetail()}</div>
       </div>
     </div>`;
+  if (state.reportFocusRef) {
+    const ref = root.querySelector(`[data-ref-id="${CSS.escape(state.reportFocusRef)}"]`);
+    if (ref) {
+      ref.scrollIntoView({ block: 'center' });
+      ref.classList.add('flash');
+    }
+  }
 }
 
 function renderRunDetail() {
@@ -2540,13 +2730,13 @@ function renderRunDetail() {
       <button class="btn" data-action="report-show-folder">在文件夹中显示</button>
       <span class="small-text muted" style="align-self:center">${esc(state.runFile.path)}</span>
     </div>
-    <div class="md-preview">${mdToHtml(state.runFile.markdown)}</div>`;
+    <div class="md-preview">${reportMarkdownHtml(state.runFile.markdown)}</div>`;
   } else if (run.status === 'succeeded') {
     html += '<div class="small-text muted">正在加载报告内容…</div>';
   }
   if (Array.isArray(run.source_refs) && run.source_refs.length) {
     html += `<div class="refs-title">证据来源（${run.source_refs.length}）</div>` + run.source_refs.map((r) => `
-      <div class="ref-item">
+      <div class="ref-item ${state.reportFocusRef === r.ref ? 'focused' : ''}" data-ref-id="${esc(r.ref)}">
         <div class="ref-head">
           <span class="badge blue">${esc(REF_TYPE_ZH[r.type] || r.type)}</span>
           <code>${esc(r.ref)}</code>
@@ -2555,6 +2745,17 @@ function renderRunDetail() {
         ${r.excerpt ? `<div class="ref-excerpt">${esc(r.excerpt)}</div>` : ''}
       </div>`).join('');
   }
+  return html;
+}
+
+function reportMarkdownHtml(md) {
+  let html = mdToHtml(md);
+  html = html.replace(/（来源：([^）]+)）/g, (_m, ids) => {
+    const links = ids.split(/,\s*/).map((sid) =>
+      `<button class="cite-link" data-action="locate-report-source"
+         data-source-id="${esc(sid)}" title="定位到证据卡">${esc(sid)}</button>`).join('、');
+    return `（来源：${links}）`;
+  });
   return html;
 }
 
@@ -2869,6 +3070,7 @@ async function toggleProvider(id) {
     });
     await loadProviders();
     await loadModelStatus().catch(() => {});
+    if (state.view === 'settings') renderSettings();
   } catch (err) { handleApiError(err); }
 }
 
@@ -3247,8 +3449,11 @@ function loadPrefs() {
 function applyPrefs() {
   const p = state.prefs;
   document.documentElement.dataset.theme = p.theme || 'system';
-  document.body.classList.toggle('font-large', Number(p.fontScale) > 1.05);
-  document.body.classList.toggle('font-small', Number(p.fontScale) < 0.96);
+  const scale = Number(p.fontScale) || 1;
+  document.documentElement.style.setProperty('--font-scale', String(scale));
+  document.body.style.zoom = scale === 1 ? '' : String(scale);
+  document.body.classList.toggle('font-large', scale > 1.05);
+  document.body.classList.toggle('font-small', scale < 0.96);
 }
 
 async function saveBackendSetting(patch) {
@@ -3489,24 +3694,83 @@ function renderSettings() {
       <div class="config-actions"><button class="btn small" data-action="nav" data-view="memory">打开长期记忆页</button></div>
     </div>`;
   } else if (section === 'model') {
+    const providers = state.providers || [];
+    const options = [];
+    for (const pr of providers) {
+      for (const m of (pr.models || [])) {
+        options.push({ value: `${pr.id}|${m.id}`, label: `${pr.name} / ${m.name || m.id}` });
+      }
+    }
+    const activeVal = state.activeModel
+      ? `${state.activeModel.provider_id}|${state.activeModel.model_id}` : '';
+    const modelOptions = (selected) => options.map((o) =>
+      `<option value="${esc(o.value)}" ${o.value === selected ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+    const roles = ['reply', 'judge', 'report_evidence', 'report_draft'];
+    const roleRows = roles.map((r) => {
+      const sel = (state.roles || {})[r];
+      const cur = sel ? `${sel.provider_id}|${sel.model_id}` : '';
+      return `<div class="settings-row"><span>${esc(ROLE_ZH[r] || r)}</span>
+        <select data-change="settings-role" data-role="${r}">
+          <option value="">继承默认回复模型</option>${modelOptions(cur)}
+        </select></div>`;
+    }).join('');
+    const providerRows = providers.map((pr) => `
+      <div class="settings-row"><span>${esc(pr.name)}</span>
+        <span class="small-text muted">${esc(pr.key_masked || '未配置密钥')} · ${(pr.models || []).length} 个模型</span>
+        <span class="badge ${pr.enabled ? 'green' : 'gray'}">${pr.enabled ? '启用' : '禁用'}</span>
+        <button class="btn small" data-action="provider-toggle" data-id="${esc(pr.id)}">${pr.enabled ? '禁用' : '启用'}</button>
+        <button class="btn small" data-action="nav" data-view="config">编辑</button>
+      </div>`).join('');
     body = `<div class="card"><h3>模型与服务</h3>
-      <div class="kv"><span class="k">当前回复模型</span><span class="v">${esc((s.active && (s.active.model_id || '')) || '未配置')}</span></div>
-      <p class="small-text muted">服务商、模型目录与角色覆盖在服务商管理中编辑；聊天输入框的选择只作用于当前会话。</p>
+      <div class="settings-row"><span>默认回复模型</span>
+        <select data-change="settings-default-model">${modelOptions(activeVal) || '<option value="">未配置</option>'}</select></div>
+      ${roleRows}
+      <div class="settings-subtitle">服务商</div>
+      ${providerRows || '<div class="small-text muted">尚未配置服务商。</div>'}
       <div class="config-actions">
-        <button class="btn primary" data-action="nav" data-view="config">服务商管理</button>
+        <button class="btn" data-action="nav" data-view="config">服务商管理</button>
         <button class="btn" data-action="nav" data-view="model">连接诊断</button>
-      </div></div>`;
+      </div>
+      <p class="small-text muted">会话输入区的选择只作用于当前会话；此处是全局默认与角色覆盖。</p>
+    </div>`;
   } else if (section === 'usage') {
+    const u = state.usage || { calls: [], model: [] };
+    const calls = u.calls || [];
+    const totalTokens = calls.reduce((n, c) => n + (c.total_tokens || 0), 0);
+    const totalCalls = calls.length;
+    const modelRows = (u.model || []).slice(0, 6).map((m) =>
+      `<div class="settings-row"><span>${esc(m.model || m.provider || '')}</span>
+        <span class="small-text muted">${fmtNum(m.calls || 0)} 次 · ${fmtNum(m.total_tokens || 0)} tok</span></div>`).join('');
+    const callRows = calls.slice(0, 8).map((c) =>
+      `<div class="settings-row"><span>${esc(fmtTime(c.created_at))}</span>
+        <span class="small-text muted">${esc(c.role || '')} · ${esc(c.provider_id || '')}/${esc(c.model || '')} · ${fmtNum(c.total_tokens || 0)} tok</span></div>`).join('');
     body = `<div class="card"><h3>用量与费用</h3>
-      <p class="small-text muted">按日/按模型用量、调用明细与单价设置集中在消费计量页。</p>
-      <button class="btn primary" data-action="nav" data-view="usage">打开消费计量</button></div>`;
+      <div class="learning-stats"><span>调用 <strong>${fmtNum(totalCalls)}</strong></span>
+        <span>合计 <strong>${fmtNum(totalTokens)}</strong> tok</span></div>
+      ${modelRows ? `<div class="settings-subtitle">按模型</div>${modelRows}` : ''}
+      ${callRows ? `<div class="settings-subtitle">最近调用</div>${callRows}` : '<div class="small-text muted">暂无调用记录。</div>'}
+      <div class="config-actions"><button class="btn" data-action="nav" data-view="usage">打开完整计量与单价设置</button></div>
+    </div>`;
   } else if (section === 'report') {
+    const mem = state.memories;
+    const personal = mem && mem.personal_report_preference;
+    const effective = mem && mem.effective_report_preference;
+    const prefText = effective ? valueSummary('report_preference', effective.value) : '已完成、阻塞、下一步（系统默认）';
+    const source = effective
+      ? (effective.project_id == null ? '个人默认' : '当前项目覆盖') : '系统默认';
     body = `<div class="card"><h3>周报与导出</h3>
-      <p class="small-text muted">个人默认栏目与项目覆盖在记忆页的「周报偏好」中维护；生效栏目按项目覆盖个人默认。</p>
+      <div class="settings-row"><span>生效栏目</span><span class="small-text">${esc(prefText)}</span></div>
+      <div class="settings-row"><span>生效来源</span><span class="badge blue">${esc(source)}</span></div>
+      <div class="settings-row"><span>个人默认偏好</span>
+        <span class="small-text muted">${personal ? esc(valueSummary('report_preference', personal.value)) : '未设置'}</span>
+        ${personal ? `<button class="btn small" data-action="mem-edit" data-item-id="${esc(personal.id)}">编辑个人默认</button>` : ''}</div>
       <div class="config-actions">
-        <button class="btn" data-action="nav" data-view="memory">编辑周报偏好</button>
+        <button class="btn" data-action="nav" data-view="memory">打开项目记忆</button>
         <button class="btn" data-action="open-exports">打开导出目录</button>
-      </div></div>`;
+        <button class="btn" data-action="nav" data-view="report">去生成周报</button>
+      </div>
+      <p class="small-text muted">项目覆盖优先于个人默认；未设置时使用系统栏目。</p>
+    </div>`;
   } else {
     body = `<div class="card"><h3>应用与诊断</h3>
       <div class="kv"><span class="k">版本</span><span class="v">${esc(s.version || '0.2.1')}</span></div>
@@ -3667,6 +3931,21 @@ const actions = {
     try { switchView('chat'); await selectThread(Number(el.dataset.id)); }
     catch (err) { handleApiError(err); }
   },
+  'search-open-thread-result': async (el) => {
+    try {
+      const projectId = Number(el.dataset.project);
+      if (projectId !== state.projectId) await selectProject(projectId);
+      switchView('chat');
+      await selectThread(Number(el.dataset.thread));
+      state.wsSearch = ''; state.wsSearchOpen = false; state.wsSearchFocus = false;
+      state.searchResults = null;
+      renderSidebar();
+    } catch (err) { handleApiError(err); }
+  },
+  'locate-report-source': (el) => {
+    state.reportFocusRef = el.dataset.sourceId;
+    renderReport();
+  },
   'receipt-open': (el) => openReceipt(Number(el.dataset.turnId), Number(el.dataset.index)),
   'stop-generation': () => stopGeneration(),
   'nav-settings': () => switchView('settings'),
@@ -3698,6 +3977,19 @@ const actions = {
   'mem-edit-reload': () => reloadLatestForEdit(),
   'mem-archive': (el) => archiveMemory(Number(el.dataset.itemId)),
   'mem-refresh': () => loadMemories().catch(handleApiError),
+  'mem-filter': (el) => {
+    state.memFilter = el.dataset.filter;
+    if (state.memFilter === 'archived' && !state.memoriesArchived) loadArchivedMemories();
+    else renderMemory();
+  },
+  'mem-add-focus': () => {
+    const el = document.getElementById('mem-add');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  },
+  'mem-add-scope': (el) => { state.memAdd = { ...state.memAdd, scope: el.dataset.scope }; renderMemory(); },
+  'mem-add-kind': (el) => { state.memAdd = { ...state.memAdd, kind: el.dataset.kind }; renderMemory(); },
+  'mem-add-dimension': (el) => { state.memAdd = { ...state.memAdd, dimension: el.dataset.dimension }; renderMemory(); },
+  'mem-add-submit': () => submitAddMemory(),
   'goto-source-message': (el) => gotoSourceMessage(Number(el.dataset.messageId)),
   'report-generate': () => generateReport(),
   'report-select-run': (el) => selectRun(Number(el.dataset.id)).catch(handleApiError),
@@ -3830,6 +4122,28 @@ document.addEventListener('change', (e) => {
     saveSettings({ review_mode: el.value });
   } else if (kind === 'settings-extraction_mode') {
     saveSettings({ extraction_mode: el.value });
+  } else if (kind === 'settings-default-model') {
+    const [pid, mid] = (el.value || '').split('|');
+    if (pid && mid) {
+      api('/api/models/active', { method: 'PUT', body: { provider_id: pid, model_id: mid } })
+        .then((res) => {
+          state.activeModel = res.active || { provider_id: pid, model_id: mid };
+          toast('默认回复模型已切换', 'success');
+          loadModelStatus().catch(() => {});
+          renderSettings();
+        }).catch(handleApiError);
+    }
+  } else if (kind === 'settings-role') {
+    const role = el.dataset.role;
+    const v = el.value;
+    let body = { role };
+    if (v) {
+      const [pid, mid] = v.split('|');
+      body = { role, provider_id: pid, model_id: mid };
+    }
+    api('/api/models/roles', { method: 'PUT', body })
+      .then((res) => { state.roles = res.roles || {}; toast('角色模型已更新', 'success'); renderSettings(); })
+      .catch(handleApiError);
   } else if (kind === 'role-set') {
     setRole(el.dataset.role, el.value);
   } else if (kind === 'provider-template') {
@@ -3866,7 +4180,15 @@ document.addEventListener('input', (e) => {
   } else if (e.target.id === 'ws-search-input') {
     state.wsSearch = e.target.value;
     state.wsSearchFocus = true;
+    state.searchResults = null;
     renderSidebar();
+    scheduleSearch();
+  } else if (e.target.id === 'mem-query') {
+    state.memQuery = e.target.value;
+    const pos = e.target.selectionStart;
+    renderMemory();
+    const el = document.getElementById('mem-query');
+    if (el) { el.focus(); el.setSelectionRange(pos, pos); }
   } else if (e.target.dataset && e.target.dataset.modelField) {
     readProviderForm(); // 同步模型行输入到表单状态（不重渲染，保持焦点）
   }

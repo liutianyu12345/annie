@@ -343,6 +343,50 @@ STEPS = [
           return {section, approved: true, deleted: true, menu: true};
         })()
     """, lambda r: all(r.values())),
+    ("R13-memory-settings-search-cite", "chat", """
+        (async () => {
+          """ + CHAT_CONTROLS + """
+          switchView('memory');
+          await loadReview(); await loadMemories(); await loadProfile(); renderMemory();
+          await new Promise(r => setTimeout(r, 300));
+          const filters = document.querySelectorAll('[data-action="mem-filter"]').length;
+          const addForm = !!document.getElementById('mem-add');
+          const title = '回归任务 ' + Date.now();
+          document.getElementById('mem-add-title').value = title;
+          document.querySelector('[data-action="mem-add-submit"]').click();
+          await waitFor(() => [...document.querySelectorAll('.mem-item .mem-summary')]
+            .some(e => e.textContent.includes('回归任务')), '面板添加任务');
+          document.querySelector('[data-action="mem-filter"][data-filter="archived"]').click();
+          await new Promise(r => setTimeout(r, 500));
+          const archived = document.querySelector('.mem-filters .chip.active')?.textContent.trim() === '已归档';
+          switchView('settings');
+          state.settingsSection = 'model'; renderSettings();
+          await new Promise(r => setTimeout(r, 200));
+          const modelInline = document.querySelectorAll('#view-settings select').length >= 2;
+          state.settingsSection = 'usage'; renderSettings();
+          const usageInline = document.querySelectorAll('#view-settings .settings-row').length >= 3;
+          state.settingsSection = 'report'; renderSettings();
+          const reportInline = document.getElementById('view-settings').innerText.includes('生效栏目');
+          const box = document.getElementById('ws-search-input');
+          state.wsSearchOpen = true; renderSidebar();
+          const input = document.getElementById('ws-search-input');
+          input.value = '导出'; input.dispatchEvent(new Event('input', {bubbles: true}));
+          await waitFor(() => document.querySelectorAll('.search-results mark').length > 0, '搜索高亮');
+          const highlight = document.querySelectorAll('.search-results mark').length > 0;
+          const crossProject = document.querySelectorAll('.search-results .search-item').length > 0;
+          state.runDetail = {id: 1, status: 'succeeded', steps: [], start_date: '2026-12-01',
+            end_date: '2026-12-08', source_refs: [{ref: 'ev1', type: 'note', date: '2026-12-02', excerpt: '完成登录'}]};
+          state.runFile = {path: 'x.md', markdown: '## 已完成\\n\\n- 完成登录（来源：ev1）'};
+          switchView('report'); renderReport();
+          const cite = document.querySelector('[data-action="locate-report-source"][data-source-id="ev1"]');
+          const citeButton = !!cite;
+          if (cite) cite.click();
+          await new Promise(r => setTimeout(r, 250));
+          const focused = !!document.querySelector('.ref-item.focused');
+          return {filters, addForm, archived, modelInline, usageInline, reportInline,
+                  highlight, crossProject, citeButton, focused};
+        })()
+    """, lambda r: all(r.values())),
 ]
 
 

@@ -346,7 +346,47 @@ def test_stop_generation_and_retry(env):
     run(_())
 
 
-# ---------- 报告并发读取与终态 ----------
+# ---------- 搜索 / 手动添加记忆 ----------
+
+def test_search_across_projects_and_manual_memory(env):
+    app, fake, root = env
+    c, p, t = setup(env)
+    conn = app.state.conn
+    ms_receive(conn, t["id"], "我在学 Python，先做登录")
+    root2 = root.parent / "proj2"
+    root2.mkdir()
+    p2 = run(c.post("/api/projects", json={"name": "项目二", "root_path": str(root2)})).json()
+    t2 = run(c.post(f"/api/projects/{p2['id']}/threads")).json()
+    ms_receive(conn, t2["id"], "Python 导出脚本先放着")
+    # 跨项目搜索：项目名、会话内容
+    s = run(c.get("/api/search?q=Python")).json()
+    ids = {x["id"] for x in s["threads"]}
+    assert t["id"] in ids and t2["id"] in ids
+    assert any(x["name"] == "项目二" for x in run(c.get("/api/search?q=项目二")).json()["projects"])
+    # 手动添加项目任务
+    r = run(c.post(f"/api/projects/{p['id']}/memories",
+                   json={"kind": "task", "value": {"title": "手动任务", "status": "todo"}}))
+    assert r.status_code == 201
+    mems = run(c.get(f"/api/projects/{p['id']}/memories")).json()["items"]
+    assert any(m["value"].get("title") == "手动任务" for m in mems)
+    # 个人周报偏好
+    r2 = run(c.post(f"/api/projects/{p['id']}/memories",
+                    json={"kind": "report_preference", "scope": "personal",
+                          "value": {"sections": ["进展", "风险"]}}))
+    assert r2.status_code == 201
+    # 非法作用范围
+    bad = run(c.post(f"/api/projects/{p['id']}/memories",
+                     json={"kind": "task", "scope": "personal",
+                           "value": {"title": "x", "status": "todo"}}))
+    assert bad.status_code == 400
+    # 手动添加个人画像
+    r3 = run(c.post("/api/profile", json={"dimension": "habit", "text": "习惯用表格看对比"}))
+    assert r3.status_code == 201
+    claims = run(c.get(f"/api/profile?project_id={p['id']}")).json()["claims"]
+    assert any(x["text"] == "习惯用表格看对比" for x in claims)
+
+
+# ---------- 周报并发读取与终态 ----------
 
 def test_report_status_always_readable_during_run(env, tmp_path):
     from backend import memory_service as ms_mod

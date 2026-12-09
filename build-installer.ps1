@@ -24,11 +24,11 @@ if ($rcedit) {
         --set-version-string ProductName '安妮 ANNIE' `
         --set-version-string FileDescription '安妮 ANNIE 本地个人 Agent 助手' `
         --set-version-string CompanyName 'liutianyu12345' `
-        --set-file-version 0.2.2.0 --set-product-version 0.2.2.0
+        --set-file-version 0.2.3.0 --set-product-version 0.2.3.0
     Write-Host "rcedit 预写入完成: $rcedit"
 } else {
     Write-Warning '未找到缓存 rcedit；安装包图标仍由 NSIS 编译期写入，应用 exe 图标将为默认'
 }
 npm run dist
 if ($LASTEXITCODE -ne 0) { Write-Error 'electron-builder 失败'; exit 1 }
-Write-Host "安装包：$root\desktop\release\ANNIE-Setup-0.2.2.exe"
+Write-Host "安装包：$root\desktop\release\ANNIE-Setup-0.2.3.exe"

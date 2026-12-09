@@ -709,3 +709,32 @@ body.font-large .md-body,body.font-large .msg,body.font-large .composer-input{fo
 body.font-small .md-body,body.font-small .msg,body.font-small .composer-input{font-size:13px}
 html[data-theme="light"]{color-scheme:light}
 html[data-theme="dark"]{color-scheme:dark}
+
+/* ---------- 0.2.3：四区记忆 / 内联设置 / 搜索高亮 / 引用定位 ---------- */
+.memory-sections .mem-section { margin-bottom: 12px; }
+.mem-filters { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 8px 0 12px; }
+.chip { border: 1px solid var(--line); background: transparent; color: var(--muted);
+  padding: 5px 10px; border-radius: 999px; font-size: 12px; cursor: pointer; }
+.chip:hover { border-color: var(--primary); color: var(--text); }
+.chip.active { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.mem-search { margin-left: auto; min-width: 200px; flex: 0 1 260px; border: 1px solid var(--line);
+  background: var(--input-bg, var(--chip)); color: var(--text); border-radius: 8px;
+  padding: 8px 10px; font-size: 13px; }
+.settings-subtitle { margin: 14px 0 4px; font-size: 12px; letter-spacing: .4px;
+  color: var(--muted); text-transform: uppercase; }
+.settings-row select { border: 1px solid var(--line); background: var(--input-bg, var(--chip));
+  color: var(--text); border-radius: 8px; padding: 7px 8px; font-size: 13px; min-width: 240px; }
+.search-group { margin: 6px 0 2px; font-size: 11px; letter-spacing: .4px;
+  color: var(--muted); text-transform: uppercase; }
+.search-item .search-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.search-item .search-title { font-size: 13px; color: var(--text); }
+.search-item .search-snippet { font-size: 12px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-results mark, .search-snippet mark { background: var(--warn-bg); color: var(--warn-text);
+  border-radius: 3px; padding: 0 2px; }
+.cite-link { border: 0; background: var(--chip); color: var(--link); font-size: 12px;
+  padding: 1px 5px; border-radius: 5px; cursor: pointer; margin: 0 1px; }
+.cite-link:hover { background: var(--hover); text-decoration: underline; }
+.ref-item.focused { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-weak, var(--chip)); }
+.ref-item.flash { animation: refFlash 1.4s ease; }
+@keyframes refFlash { 0% { background: var(--primary-weak, var(--chip)); } 100% { background: transparent; } }

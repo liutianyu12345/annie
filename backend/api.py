@@ -453,6 +453,102 @@ def get_memories(request: Request, project_id: int, at: int | None = None,
                             include_archived=include_archived)
 
 
+def _snippet(text: str, q: str, width: int = 60) -> str:
+    text = (text or "").replace("\n", " ")
+    pos = text.lower().find(q.lower())
+    if pos < 0:
+        return text[:width]
+    start = max(0, pos - width // 2)
+    end = min(len(text), pos + len(q) + width // 2)
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+@router.get("/api/search")
+def search(request: Request, q: str = "", limit: int = 20):
+    q = (q or "").strip()
+    if not q:
+        return {"query": q, "projects": [], "threads": []}
+    conn = _conn(request)
+    like = f"%{q}%"
+    limit = max(1, min(limit, 50))
+    projects = [dict(r) for r in conn.execute(
+        "SELECT id, name FROM projects WHERE name LIKE ? ORDER BY name LIMIT ?",
+        (like, limit))]
+    rows = conn.execute(
+        """SELECT t.id, t.project_id, t.title, p.name AS project_name,
+                  (SELECT content FROM messages m WHERE m.thread_id=t.id
+                   ORDER BY m.id ASC LIMIT 1) AS preview
+           FROM threads t JOIN projects p ON p.id=t.project_id
+           WHERE t.deleted_at IS NULL AND (t.title LIKE ?
+                 OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id=t.id
+                            AND m.content LIKE ?))
+           ORDER BY t.id DESC LIMIT ?""", (like, like, limit)).fetchall()
+    threads = []
+    for r in rows:
+        d = dict(r)
+        preview = d.get("preview") or ""
+        if q.lower() not in (d.get("title") or "").lower() \
+                and q.lower() not in preview.lower():
+            hit = conn.execute(
+                "SELECT content FROM messages WHERE thread_id=? AND content LIKE ? "
+                "ORDER BY id LIMIT 1", (d["id"], like)).fetchone()
+            preview = hit["content"] if hit else preview
+        d["snippet"] = _snippet(preview, q)
+        threads.append(d)
+    return {"query": q, "projects": projects, "threads": threads}
+
+
+@router.post("/api/projects/{project_id}/memories", status_code=201)
+def post_memory(request: Request, project_id: int, body: dict | None = None):
+    body = body or {}
+    kind = body.get("kind")
+    scope = body.get("scope", "project")
+    value = body.get("value")
+    if kind not in ("task", "focus", "decision", "report_preference"):
+        raise ServiceError("validation_error", "记忆类型不合法")
+    if scope not in ("project", "personal"):
+        raise ServiceError("validation_error", "作用范围不合法")
+    if scope == "personal" and kind != "report_preference":
+        raise ServiceError("scope_error", "只有周报偏好支持个人作用范围")
+    if not isinstance(value, dict) or not value:
+        raise ServiceError("validation_error", "缺少记忆字段")
+    conn = _conn(request)
+    ms.get_project(conn, project_id)
+    with ms.transaction(conn):
+        cur = conn.execute(
+            """INSERT INTO memory_events(request_id, project_id, source, status,
+                   request_json, created_at) VALUES(?,?,?,?,?,?)""",
+            (f"panel-{uuid.uuid4()}", project_id, "panel", "pending",
+             ms.jdumps({"kind": kind, "value": value, "scope": scope}), ms.now_ms()))
+        event_id = cur.lastrowid
+    res = ms.commit_changes(conn, event_id, project_id,
+                            [{"kind": kind, "value": value, "scope": scope}])
+    if not res["applied"]:
+        raise ServiceError("invalid_state", "没有产生新的记忆版本", 409)
+    return {"item": res["applied"][0], "commit_status": res["status"]}
+
+
+@router.post("/api/profile", status_code=201)
+def post_profile(request: Request, body: dict | None = None):
+    body = body or {}
+    text = (body.get("text") or "").strip()
+    if not text:
+        raise ServiceError("validation_error", "画像内容不能为空")
+    if body.get("dimension") not in ("preference", "habit", "goal", "fact", "experience"):
+        raise ServiceError("validation_error", "画像维度不合法")
+    if body.get("scope", "personal") not in ("project", "personal"):
+        raise ServiceError("validation_error", "作用范围不合法")
+    payload = {"type": "profile", "dimension": body["dimension"],
+               "claim_key": body.get("claim_key") or ms.make_key(text),
+               "text": text, "value": body.get("value"),
+               "aliases": body.get("aliases") or [],
+               "scope": body.get("scope", "personal")}
+    res = profile.apply_claim(_conn(request), payload, source_kind="panel",
+                              source_ref=0, thread_id=None, message_id=None,
+                              project_id=body.get("project_id"))
+    return res
+
+
 @router.get("/api/memories/{item_id}/versions")
 def get_versions(request: Request, item_id: int):
     return ms.list_versions(_conn(request), item_id)

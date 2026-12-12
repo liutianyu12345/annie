@@ -22,3 +22,7 @@ probe*-result.json
 probe*-shot.png
 demo-frames/
 demo-*.png
+
+demo0*.png
+demo*.srt
+capture-error-*.txt

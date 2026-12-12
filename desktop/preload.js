@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld('continuum', {
   /** 外观与聊天操作偏好（userData/preferences.json）。 */
   getPreferences: () => ipcRenderer.invoke('continuum:get-preferences'),
   setPreferences: (patch) => ipcRenderer.invoke('continuum:set-preferences', patch),
+  /** dev-only：把当前窗口截图写入 CONTINUUM_SNAPSHOT_DIR。 */
+  capture: (name) => ipcRenderer.invoke('continuum:capture', name),
   /** 订阅后端进程事件（如意外退出）。返回取消订阅函数。 */
   onBackendEvent: (callback) => {
     const listener = (_event, payload) => callback(payload);

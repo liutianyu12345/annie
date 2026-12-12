@@ -2,6 +2,20 @@
 
 本文件记录 ANNIE（安妮）的版本发布说明与变更。格式参考 Keep a Changelog。
 
+## 0.2.7 - 2026-12-12
+
+### 新增与优化
+
+- 工作区搜索支持 Ctrl+K、项目范围筛选、键盘导航及消息原文定位。
+- 新会话显示项目进度、优先事项和快速操作，更新欢迎页、导航和模型配置页。
+- 按项目恢复会话及草稿，防止旧项目的请求结果覆盖当前会话状态。
+- 流式增量按帧合并更新，优化重复绘制；会话用量改为批量读取。
+- 后端 86 项自动化测试、前端 7 个隔离浏览器场景通过。
+- NSIS exe 与 Windows 本地备用 MSI 安装包均已生成：`ANNIE-Setup-0.2.7.exe`（118.3 MiB）通过静默安装与应用/内置后端启动冒烟；MSI 内嵌 989 个文件逐一校验，Windows Installer 数据库加载和成本计算通过。
+- 演示视频：跨会话记住「Python 新手」并在新会话按水平出题，无声、中文字幕。
+
+- **分发**：安装包通过 [GitHub Release v0.2.7](https://github.com/liutianyu12345/annie/releases/tag/v0.2.7) 附件分发（`ANNIE-Setup-0.2.7.exe`，118.3 MiB；SHA-256 `ab81b219fc74e40ea1e010aee0fbf3cbd5cefe42b0a3f35e3458244ebad3bb0d`）；演示视频 [annie-demo-0.2.7.mp4](docs/assets/annie-demo-0.2.7.mp4)（18s，无声中文字幕）。
+
 ## 0.2.6 - 2026-12-09
 
 ### 新增与优化

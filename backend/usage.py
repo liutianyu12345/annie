@@ -113,6 +113,25 @@ class Metering:
     def turn_usage(self, turn_id: int) -> dict | None:
         rows = self.conn.execute(
             "SELECT * FROM model_calls WHERE turn_id=?", (turn_id,)).fetchall()
+        return self._summarize_turn(rows)
+
+    def thread_usage(self, thread_id: int, turns: list[dict]) -> tuple[dict, dict]:
+        """同一批调用记录生成逐轮用量与会话汇总，兼容只有 turn_id 的记录。"""
+        groups = {turn["id"]: [] for turn in turns}
+        calls = []
+        for row in self.conn.execute(
+            """SELECT * FROM model_calls
+               WHERE thread_id=? OR turn_id IN (SELECT id FROM turns WHERE thread_id=?)
+               ORDER BY id""", (thread_id, thread_id)
+        ):
+            if row["turn_id"] in groups:
+                groups[row["turn_id"]].append(row)
+            if row["thread_id"] == thread_id:
+                calls.append(row)
+        usage = {tid: self._summarize_turn(rows) for tid, rows in groups.items()}
+        return usage, self._summarize_thread(len(turns), calls)
+
+    def _summarize_turn(self, rows) -> dict | None:
         if not rows:
             return None
         reported = [r for r in rows if r["usage_reported"]]
@@ -140,6 +159,9 @@ class Metering:
             "SELECT COUNT(*) c FROM turns WHERE thread_id=?", (thread_id,)).fetchone()["c"]
         rows = self.conn.execute(
             "SELECT * FROM model_calls WHERE thread_id=?", (thread_id,)).fetchall()
+        return self._summarize_thread(turns, rows)
+
+    def _summarize_thread(self, turns: int, rows) -> dict:
         last = rows[-1]["model"] if rows else None
         cache = self._cache_fields(rows)
         return {"turns": turns,

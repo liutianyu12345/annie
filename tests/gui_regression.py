@@ -376,13 +376,13 @@ STEPS = [
           const usageInline = document.querySelectorAll('#view-settings .settings-row').length >= 3;
           state.settingsSection = 'report'; renderSettings();
           const reportInline = document.getElementById('view-settings').innerText.includes('生效栏目');
-          const box = document.getElementById('ws-search-input');
-          state.wsSearchOpen = true; renderSidebar();
+          document.querySelector('[data-action="ws-search-toggle"]').click();
           const input = document.getElementById('ws-search-input');
           input.value = '导出'; input.dispatchEvent(new Event('input', {bubbles: true}));
           await waitFor(() => document.querySelectorAll('.search-results mark').length > 0, '搜索高亮');
           const highlight = document.querySelectorAll('.search-results mark').length > 0;
           const crossProject = document.querySelectorAll('.search-results .search-item').length > 0;
+          document.getElementById('workspace-search').close();
           state.runDetail = {id: 1, status: 'succeeded', steps: [], start_date: '2026-12-01',
             end_date: '2026-12-08', source_refs: [{ref: 'ev1', type: 'note', date: '2026-12-02', excerpt: '完成登录'}]};
           state.runFile = {path: 'x.md', markdown: '## 已完成\\n\\n- 完成登录（来源：ev1）'};

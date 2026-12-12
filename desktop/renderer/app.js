@@ -60,6 +60,11 @@ const ADVICE = {
 function icon(name, size = 16) {
   const s = `width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"`;
   const paths = {
+    chat: '<path d="M3 2.5h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7l-4.5 2v-10a1 1 0 0 1 .5-1Z"/><path d="M5.5 6h5M5.5 8.5h3"/>',
+    chart: '<path d="M2 2v12h12M5 10V7M9 10V3M13 10V5"/>',
+    plan: '<rect x="2" y="3" width="12" height="11" rx="2"/><path d="M5 2v2m6-2v2M2 6h12M5 10l2 2 4-4"/>',
+    edit: '<path d="m3 10 8-8 3 3-8 8-4 1zM9 4l3 3"/>',
+    settings: '<path d="M2 5h3m3 0h6m-12 6h6m3 0h3"/><circle cx="6.5" cy="5" r="1.5"/><circle cx="9.5" cy="11" r="1.5"/>',
     folder: '<path d="M2 4.3h4.1l1.6 1.9H14v7.3H2Z"/>',
     search: '<circle cx="6.8" cy="6.8" r="4.1"/><path d="M9.9 9.9l3.6 3.6"/>',
     plus: '<path d="M8 3.2v9.6M3.2 8h9.6"/>',
@@ -146,15 +151,16 @@ class ApiError extends Error {
   }
 }
 
-async function api(pathname, { method = 'GET', body } = {}) {
+async function api(pathname, { method = 'GET', body, signal } = {}) {
   let res;
   try {
     res = await fetch(BASE + pathname, {
-      method,
+      method, signal,
       headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (networkErr) {
+    if (signal?.aborted) throw networkErr;
     const err = new Error('无法连接本地后端，请确认后端进程仍在运行。');
     err.network = true;
     throw err;
@@ -254,9 +260,6 @@ const state = {
   backendRestarting: false,
   // 壳层与交互状态
   sidebarOpen: window.innerWidth >= 860,
-  wsSearch: '',
-  wsSearchOpen: false,
-  wsSearchFocus: false,
   chatTab: 'chat',
   chatScrollTop: null,
   traceScrollTop: null,
@@ -265,7 +268,6 @@ const state = {
   collapsedEvents: new Set(),
   traceExpanded: new Set(),
   detailsOpen: false,
-  runningReportCount: null,
   // ---- 修复文档：会话树/线程模型/流式/草稿/设置 ----
   expandedProjectId: null,
   threadModelPref: null, // 新建会话前暂存的模型选择 {provider_id,model_id}|null
@@ -278,9 +280,6 @@ const state = {
   settingsLoaded: false,
   learning: null,
   threadMenuOpen: null,
-  searchResults: null,
-  searchLoading: false,
-  searchError: '',
   memFilter: 'project',
   memQuery: '',
   memoriesArchived: null,
@@ -371,7 +370,6 @@ function popoverOpen() {
 
 // ---------- 简单 Markdown 渲染（先转义再转换；围栏代码带语言标签与复制） ----------
 
-const codeSnippets = []; // 复制只取原文本
 
 function mdInline(text) {
   let t = esc(text);
@@ -383,9 +381,8 @@ function mdInline(text) {
 }
 
 function codeBlockHtml(lang, raw) {
-  const idx = codeSnippets.push(raw) - 1;
   return `<div class="code-block"><div class="code-head"><span class="code-lang">${esc(lang || '代码')}</span>` +
-    `<button class="code-copy" data-action="copy-code" data-code-index="${idx}" aria-label="复制代码">${icon('copy', 13)} 复制</button></div>` +
+    `<button class="code-copy" data-action="copy-code" aria-label="复制代码">${icon('copy', 13)} 复制</button></div>` +
     `<pre><code>${esc(raw)}</code></pre></div>`;
 }
 
@@ -481,32 +478,45 @@ async function loadProjects() {
   state.expandedProjectId = state.expandedProjectId || state.projectId;
 }
 
-async function selectProject(pid) {
+async function selectProject(pid, threadId) {
   state.projectId = pid;
   state.expandedProjectId = pid;
   try { localStorage.setItem('annie.lastProject', String(pid)); } catch (_) { /* 忽略 */ }
   state.threads = [];
-  state.memories = null; state.runs = []; state.selectedRunId = null;
+  invalidateMemories();
+  state.memoriesArchived = null; state.profileClaims = []; state.learning = null;
+  graphRequest++;
+  state.graph = null; state.graphFocus = null; state.graphLoading = false;
+  state.graphError = ''; state.graphView = { x: 0, y: 0, k: 1 };
+  state.runs = []; state.selectedRunId = null;
   state.runDetail = null; state.runFile = null; state.generateRequestId = null;
   closeRunStream();
   activateThread(null);
-  loadRunningReports();
-  if (state.view === 'chat') { await loadThreads(); renderChat(); }
-  else if (state.view === 'memory') { await loadMemories(); }
-  else if (state.view === 'report') { await loadRuns(); renderReport(); }
-  else renderCurrentView();
+  await loadThreads({ target: threadId });
+  if (pid === state.projectId) switchView(state.view);
 }
 
-async function loadThreads() {
+function rememberedThread(pid) {
+  try {
+    const saved = localStorage.getItem(`annie.lastThread.${pid}`) ?? localStorage.getItem('annie.lastThread');
+    return Number(saved) || null;
+  } catch (_) { return null; }
+}
+
+async function loadThreads({ target, restore = true } = {}) {
   const pid = state.projectId;
   const selection = threadSelection;
   if (!pid) return;
-  const data = await api(`/api/projects/${pid}/threads`);
-  if (selection !== threadSelection || pid !== state.projectId) return;
+  const request = api(`/api/projects/${pid}/threads`);
+  selection.threadListRequest = request;
+  const data = await request;
+  if (selection !== threadSelection || selection.threadListRequest !== request || pid !== state.projectId) return;
   state.threads = data.threads || [];
-  if (!state.threadId && state.threads.length) {
-    await selectThread(state.threads[0].id);
-  } else if (state.threadId && !state.threads.some((t) => t.id === state.threadId)) {
+  if (!state.threadId && restore && state.threads.length) {
+    const desired = target || rememberedThread(pid);
+    const match = state.threads.find(t => t.id === desired);
+    await selectThread((match || state.threads[0]).id);
+  } else if (state.threadId && !state.threads.some(t => t.id === state.threadId)) {
     activateThread(null);
   }
   renderSidebar();
@@ -518,9 +528,8 @@ async function selectThread(tid) {
 }
 
 function activateThread(tid) {
-  threadSelection.stream?.close();
-  clearTimeout(threadSelection.pollTimer);
-  clearTimeout(threadSelection.watchTimer);
+  closeThreadStream();
+  state.chatTab = 'chat';
   const selection = { id: tid };
   threadSelection = selection;
   state.threadId = tid;
@@ -538,7 +547,9 @@ function activateThread(tid) {
   state.streaming = null;
   state.activeTurn = null;
   state.expandedProjectId = state.projectId;
-  try { localStorage.setItem('annie.lastThread', tid || ''); } catch (_) { /* 忽略 */ }
+  if (tid) {
+    try { localStorage.setItem(`annie.lastThread.${state.projectId}`, String(tid)); } catch (_) { /* 存储不可用 */ }
+  }
   loadDraft();
   if (tid) openThreadStream(selection);
   renderSidebar();
@@ -546,26 +557,30 @@ function activateThread(tid) {
 }
 
 /* 聊天回执与优先事项摘要需要任务标题：惰性缓存当前项目记忆。 */
-function ensureMemoriesCache() {
-  if (state.memories || !state.projectId) return;
-  const pid = state.projectId;
-  api(`/api/projects/${pid}/memories?include_archived=false`)
-    .then((data) => {
-      if (state.projectId !== pid) return;
-      state.memories = data;
-      if (state.view === 'chat') renderChat();
-    })
-    .catch(() => {});
+let memoriesRequest = null;
+function invalidateMemories() {
+  memoriesRequest = null;
+  state.memories = null;
 }
 
-/* 页头元信息：本项目运行中周报数（只展示可确定数值）。 */
-async function loadRunningReports() {
-  if (!state.projectId) { state.runningReportCount = null; return; }
-  try {
-    const data = await api(`/api/projects/${state.projectId}/reports`);
-    state.runningReportCount = (data.runs || []).filter((r) => ['queued', 'running'].includes(r.status)).length;
-    if (state.view === 'chat') renderChat();
-  } catch (_) { state.runningReportCount = null; }
+function fetchMemories() {
+  const pid = state.projectId;
+  if (memoriesRequest?.pid === pid) return memoriesRequest.promise;
+  const request = { pid };
+  memoriesRequest = request;
+  request.promise = api(`/api/projects/${pid}/memories?include_archived=false`)
+    .then(data => {
+      if (state.projectId !== pid || memoriesRequest !== request) return;
+      state.memories = data;
+      state.memoriesArchived = null;
+      if (state.view === 'chat') renderChat();
+      if (state.view === 'memory') renderMemory();
+    }).finally(() => { if (memoriesRequest === request) memoriesRequest = null; });
+  return request.promise;
+}
+
+function ensureMemoriesCache() {
+  if (!state.memories && state.projectId && !memoriesRequest) fetchMemories().catch(() => {});
 }
 
 function refreshThread(selection = threadSelection) {
@@ -595,13 +610,14 @@ function refreshThread(selection = threadSelection) {
       state.events = data.events || [];
       state.turns = data.turns || [];
       // SSE 断线或晚到时以持久化状态收敛：没有运行中的轮次就结束临时气泡
-      if (!state.turns.some((t) => t.status === 'judging')) {
+      if (!state.turns.some(t => t.status === 'judging' && !t.reply_message_id
+          && (!state.activeTurn || t.id === state.activeTurn.turn_id))) {
         state.streaming = null;
         state.activeTurn = null;
       }
       for (const item of threadEventDetails()) reconcilePendingSend(item, selection.id);
       ensureMemoriesCache();
-      loadThreadStats(selection);
+      state.threadStats = data.stats || null;
       if (state.view === 'chat') renderChat();
       return data;
     } while (refresh.queued);
@@ -609,16 +625,9 @@ function refreshThread(selection = threadSelection) {
   return refresh.promise;
 }
 
-async function loadThreadStats(selection) {
-  const request = api(`/api/threads/${selection.id}/stats`);
-  selection.statsRequest = request;
-  try {
-    const stats = await request;
-    if (selection === threadSelection && selection.statsRequest === request) {
-      state.threadStats = stats;
-      if (state.view === 'chat') renderChat();
-    }
-  } catch (_) { /* 下次会话刷新时重试 */ }
+function threadUsageLabel() {
+  return state.threadStats?.calls && state.prefs.showUsage
+    ? `· 会话 ${state.threadStats.total_tokens} tok` : '';
 }
 
 function turnForEvent(eventId) {
@@ -636,77 +645,12 @@ function refreshChatStatus(selection) {
   return refreshThread(selection).catch(() => { scheduleThreadPoll(selection); });
 }
 
-function openThreadStream(selection) {
-  const stream = new EventSource(`${BASE}/api/threads/${selection.id}/events`);
-  selection.stream = stream;
-  const refresh = () => refreshChatStatus(selection);
-  const onResult = (e) => {
-    if (selection !== threadSelection) return;
-    if (e.type === 'snapshot') {
-      clearTimeout(selection.pollTimer);
-      selection.pollTimer = null;
-    }
-    try {
-      const payload = JSON.parse(e.data);
-      const pending = payload.review_pending ?? payload.pending;
-      if (typeof pending === 'number') {
-        state.reviewPending = pending;
-        renderSidebar();
-        if (state.view === 'memory' && state.memTab === 'review') loadReview();
-      }
-      if (payload.applied || e.type === 'snapshot') state.memories = null;
-      if (payload.profile && state.view === 'memory' && state.memTab === 'profile') loadProfile();
-    } catch (_) { /* 由消息接口核对持久化状态 */ }
-    refresh().then(() => {
-      if (selection === threadSelection && state.detailsOpen) loadContextMonitor();
-    });
-  };
-  const clearStreaming = () => {
-    state.streaming = null;
-    state.activeTurn = null;
-  };
-  stream.addEventListener('delta', (e) => {
-    if (selection !== threadSelection) return;
-    try {
-      const d = JSON.parse(e.data);
-      if (!d.turn_id || !d.text) return;
-      if (state.activeTurn && d.turn_id !== state.activeTurn.turn_id) return;
-      state.streaming = { turnId: d.turn_id, attemptId: d.attempt_id,
-                          text: (state.streaming?.text || '') + d.text };
-      if (state.view === 'chat' && state.chatTab === 'chat') renderChat();
-    } catch (_) { /* 忽略 */ }
-  });
-  stream.addEventListener('replied', (e) => {
-    clearStreaming();
-    refresh();
-  });
-  stream.addEventListener('stopped', () => {
-    clearStreaming();
-    refresh();
-    toast('已停止生成，可复制已生成片段或重试原请求', 'info');
-  });
-  for (const type of ['replying', 'judging', 'judge_failed']) stream.addEventListener(type, refresh);
-  for (const type of ['snapshot', 'judged', 'review']) stream.addEventListener(type, (e) => {
-    if (e.type === 'snapshot') {
-      try {
-        const d = JSON.parse(e.data);
-        if (d.active && d.active.attempt_id) {
-          state.activeTurn = { turn_id: d.turns?.[0]?.id, attempt_id: d.active.attempt_id };
-          state.streaming = { turnId: d.turns?.[0]?.id, attemptId: d.active.attempt_id,
-                              text: d.active.partial || '' };
-        }
-      } catch (_) { /* 忽略 */ }
-    }
-    onResult(e);
-  });
-  stream.onerror = () => scheduleThreadPoll(selection);
-}
-
 function closeThreadStream() {
   if (!threadSelection) return;
   threadSelection.stream?.close();
   clearTimeout(threadSelection.pollTimer);
   clearTimeout(threadSelection.watchTimer);
+  cancelAnimationFrame(threadSelection.paint);
 }
 
 function watchStreamingTurn(selection) {
@@ -715,7 +659,10 @@ function watchStreamingTurn(selection) {
   selection.watchTimer = setTimeout(async () => {
     selection.watchTimer = null;
     if (selection !== threadSelection) return;
-    try { await refreshThread(selection); } catch (_) { /* 继续重试 */ }
+    // 收到增量时 SSE 正常，等流静默后再用消息接口核对。
+    if (!selection.lastDelta || Date.now() - selection.lastDelta >= 1200) {
+      try { await refreshThread(selection); } catch (_) { /* 继续重试 */ }
+    }
     if (state.activeTurn && selection === threadSelection) watchStreamingTurn(selection);
   }, 1200);
 }
@@ -758,15 +705,16 @@ async function createThread() {
 
 async function loadMemories() {
   if (!state.projectId) { state.memories = null; renderMemory(); return; }
-  state.memories = await api(`/api/projects/${state.projectId}/memories?include_archived=false`);
-  state.memoriesArchived = null;
-  renderMemory();
+  return fetchMemories();
 }
 
 async function loadArchivedMemories() {
   if (!state.projectId) return;
   try {
-    state.memoriesArchived = await api(`/api/projects/${state.projectId}/memories?include_archived=true`);
+    const pid = state.projectId;
+    const data = await api(`/api/projects/${pid}/memories?include_archived=true`);
+    if (pid !== state.projectId) return;
+    state.memoriesArchived = data;
   } catch (err) { handleApiError(err); return; }
   if (state.view === 'memory') renderMemory();
 }
@@ -803,14 +751,16 @@ async function submitAddMemory() {
         kind: 'report_preference', value: { sections } } });
       toast('已添加周报偏好', 'success');
     }
-    state.memories = null;
+    invalidateMemories();
     await loadMemories();
   } catch (err) { handleApiError(err); }
 }
 
 async function loadRuns() {
   if (!state.projectId) { state.runs = []; renderReport(); return; }
-  const data = await api(`/api/projects/${state.projectId}/reports`);
+  const pid = state.projectId;
+  const data = await api(`/api/projects/${pid}/reports`);
+  if (state.projectId !== pid) return;
   state.runs = data.runs || [];
   renderReport();
 }
@@ -818,7 +768,9 @@ async function loadRuns() {
 async function selectRun(runId) {
   state.selectedRunId = runId;
   state.runFile = null;
-  state.runDetail = await api(`/api/runs/${runId}`);
+  const detail = await api(`/api/runs/${runId}`);
+  if (state.selectedRunId !== runId) return;
+  state.runDetail = detail;
   renderReport();
   if (['queued', 'running'].includes(state.runDetail.status)) openRunStream(runId);
   else if (state.runDetail.status === 'succeeded') await loadRunFile(runId);
@@ -916,7 +868,6 @@ function finishRun(run) {
   const idx = state.runs.findIndex((r) => r.id === run.id);
   if (idx >= 0) state.runs[idx] = run; else state.runs.unshift(run);
   renderReport();
-  loadRunningReports();
   if (run.status === 'succeeded') {
     toast('周报生成成功', 'success');
     loadRunFile(run.id);
@@ -1013,7 +964,9 @@ async function sendChat(content, { replyToEventId = null, requestId = null } = {
   if (!requestId) content = content.trim();
   if (!content) { toast('请输入内容', 'error'); return; }
   if (!state.projectId) { toast('请先添加项目', 'error'); return; }
-  if (state.sending) return;
+  if (state.sending || state.activeTurn) return;
+  const sourceKey = draftKey();
+  const sentDraft = state.drafts[sourceKey];
   state.sending = true;
   try {
     if (!state.threadId) {
@@ -1024,7 +977,8 @@ async function sendChat(content, { replyToEventId = null, requestId = null } = {
     const rid = requestId || crypto.randomUUID();
     const pending = { kind: 'chat', threadId: selection.id, content, replyToEventId, phase: 'sending' };
     pendingRequests.set(rid, pending);
-    if (!requestId && !replyToEventId) state.composerDraft = '';
+    const sendingDraft = !requestId && !replyToEventId;
+    if (sendingDraft) state.composerDraft = '';
     state.followBottom = true;
     renderChat();
 
@@ -1036,21 +990,36 @@ async function sendChat(content, { replyToEventId = null, requestId = null } = {
                 thinking_level: currentThinking() },
       });
       if (result?.event?.request_id !== rid) throw new Error('未收到完整的发送回执');
+      // 只清理发送时那份草稿。请求等待期间可能已切到其他会话或输入下一条。
+      if (sendingDraft && sentDraft && state.drafts[sourceKey] === sentDraft) {
+        delete state.drafts[sourceKey];
+        persistDrafts();
+      }
       if (result.streaming) {
-        state.activeTurn = { turn_id: result.turn_id, attempt_id: result.attempt_id };
-        state.streaming = { turnId: result.turn_id, attemptId: result.attempt_id, text: '' };
-        state.composerDraft = '';
-        saveDraft('');
-        pendingRequests.set(rid, { kind: 'chat', threadId: selection.id, content,
-                                   replyToEventId, phase: 'streaming' });
-        if (selection === threadSelection) renderChat();
-        watchStreamingTurn(selection);
+        if (selection !== threadSelection) {
+          pendingRequests.delete(rid);
+          return;
+        }
+        pending.phase = 'streaming';
+        const known = state.turns.find(t => t.id === result.turn_id);
+        if (!known || (known.status === 'judging' && !known.reply_message_id)) {
+          state.activeTurn = { turn_id: result.turn_id, attempt_id: result.attempt_id };
+          if (state.streaming?.attemptId !== result.attempt_id) {
+            state.streaming = { turnId: result.turn_id, attemptId: result.attempt_id, seq: 0, text: '' };
+          }
+          watchStreamingTurn(selection);
+        }
+        refreshChatStatus(selection);
         return;
       }
     } catch (err) {
       if (err instanceof ApiError && err.status < 500) {
         pendingRequests.delete(rid);
         if (selection === threadSelection) {
+          if (sendingDraft && !state.composerDraft) {
+            state.composerDraft = content;
+            saveDraft(content);
+          }
           handleApiError(err);
           refreshChatStatus(selection);
         }
@@ -1068,7 +1037,7 @@ async function sendChat(content, { replyToEventId = null, requestId = null } = {
     if (selection === threadSelection) {
       applyChatResponse(item, pending);
       if (item.phase === 'reply_failed') toastReplyFailure(item);
-      if (item.event.result?.applied?.length) state.memories = null;
+      if (item.event.result?.applied?.length) invalidateMemories();
       refreshChatStatus(selection);
       loadThreads().catch(() => {});
     } else if (state.threadId === selection.id) {
@@ -1223,16 +1192,7 @@ async function gotoSourceMessage(messageId) {
     const data = await api(`/api/messages/${messageId}`);
     const { thread, project } = data;
     closeAllModals();
-    if (project.id !== state.projectId) await selectProject(project.id);
-    switchView('chat');
-    await selectThread(thread.id);
-    state.followBottom = false;
-    const el = document.getElementById(`msg-${messageId}`);
-    if (el) {
-      el.scrollIntoView({ block: 'center' });
-      el.classList.add('flash');
-      setTimeout(() => el.classList.remove('flash'), 1700);
-    }
+    await openWorkspaceResult({ projectId: project.id, threadId: thread.id, messageId });
   } catch (err) { handleApiError(err); }
 }
 
@@ -1571,6 +1531,7 @@ async function submitProject() {
     closeAllModals();
     await loadProjects();
     await selectProject(project.id);
+    if (state.projectId !== project.id) return;
     if (!state.threadId) await createThread(); // 创建后切入该项目会话（无会话则新建）
     switchView('chat');
     toast(`已添加项目「${project.name}」`, 'success');
@@ -1630,7 +1591,7 @@ function renderCurrentView() {
 }
 
 function applyResponsive() {
-  const w = window.innerWidth;
+  const w = document.body.clientWidth || window.innerWidth;
   document.body.classList.toggle('narrow', w < 860);
   if (w < 860) {
     document.body.classList.remove('sidebar-collapsed');
@@ -1648,76 +1609,15 @@ function applyCompact() {
   if (main && page) page.classList.toggle('compact', main.clientWidth < 826);
 }
 
-// ---------- 侧栏：品牌 / 新会话 / 导航 / 工作区树 / 底部状态 ----------
-
-function renderSidebar() {
-  const root = document.getElementById('sidebar');
-  const q = state.wsSearch.trim().toLowerCase();
-  const expandedId = state.expandedProjectId;
-  const tree = state.projects.map((p) => {
-    const expanded = p.id === expandedId;
-    let sessions = '';
-    if (expanded) {
-      const threads = q
-        ? state.threads.filter((t) => ((t.title || t.preview || '').toLowerCase().includes(q)))
-        : state.threads;
-      const rows = threads.map((t) => `
-        <div class="tree-session ${t.id === state.threadId ? 'active' : ''}" data-action="select-thread" data-id="${esc(t.id)}" role="button" tabindex="0" title="${esc(t.title || t.preview || `会话 #${t.id}`)}">
-          <span class="t">${esc(t.title || t.preview || `会话 #${t.id}`)}</span>
-          <span class="tree-time">${esc(fmtRelative(t.last_message_at || t.created_at))}</span>
-          <button class="thread-more" data-action="thread-more" data-id="${esc(t.id)}" data-popover aria-label="会话操作" title="会话操作">⋯</button>
-        </div>`).join('');
-      sessions = `<div class="tree-sessions">${rows || '<div class="tree-empty">暂无会话</div>'}</div>`;
-    }
-    return `<div class="tree-project">
-      <div class="tree-project-head">
-        <button class="tree-project-row ${expanded ? 'expanded' : ''}" data-action="select-project-tree" data-id="${esc(p.id)}" aria-expanded="${expanded}">
-          ${icon('folder', 15)}<span class="p-name">${esc(p.name)}</span><span class="chev">${icon('chev', 12)}</span>
-        </button>
-        <button class="project-more" data-action="project-more" data-id="${esc(p.id)}" data-popover aria-label="项目操作" title="项目操作">⋯</button>
-      </div>${sessions}</div>`;
-  }).join('');
-  const searchBlock = q ? renderSearchResults() : '';
-  const configured = (state.modelConfig && state.modelConfig.configured) || (state.modelStatus && state.modelStatus.configured);
-  root.innerHTML = `
-    <div class="brand"><img src="${MASCOT}" alt=""><span class="brand-name">安妮 ANNIE</span></div>
-    <button class="new-thread-btn" data-action="new-thread" ${state.projectId ? '' : 'disabled'}>${icon('plus', 15)} 新会话</button>
-    <nav class="side-nav" aria-label="功能导航">
-      <button class="side-nav-item ${state.view === 'memory' ? 'active' : ''}" data-action="nav" data-view="memory" data-nav-view="memory">${icon('db', 15)} 项目记忆${state.reviewPending ? `<span class="badge amber nav-badge">${state.reviewPending}</span>` : ''}</button>
-      <button class="side-nav-item ${state.view === 'report' ? 'active' : ''}" data-action="nav" data-view="report" data-nav-view="report">${icon('doc', 15)} 周报任务</button>
-      <button class="side-nav-item ${state.view === 'usage' ? 'active' : ''}" data-action="more-menu" data-popover data-nav-view="usage">${icon('dots', 15)} 更多</button>
-    </nav>
-    <div class="ws-head"><span class="ws-title">工作区</span>
-      <button class="ws-icon-btn ${state.wsSearchOpen ? 'active' : ''}" data-action="ws-search-toggle" aria-label="搜索项目与会话" title="搜索">${icon('search', 14)}</button>
-      <button class="ws-icon-btn" data-action="add-project" aria-label="添加项目" title="添加项目">${icon('addproj', 15)}</button>
-    </div>
-    ${state.wsSearchOpen ? `<div class="ws-search"><input type="text" id="ws-search-input" placeholder="搜索项目名、会话标题或预览" value="${esc(state.wsSearch)}"></div>` : ''}
-    <div class="ws-tree">${searchBlock}${tree || '<div class="tree-empty">尚未添加项目<br>点击右上图标添加</div>'}</div>
-    <div class="ws-foot">
-      <div class="backend-line"><span class="dot ${state.backendAlive && !state.backendRestarting ? '' : 'bad'}"></span>${state.backendRestarting ? '本地后端重启中' : state.backendAlive ? '本地后端在线' : '本地后端离线'}</div>
-      <button class="model-entry ${state.view === 'settings' ? 'active' : ''}" data-action="nav" data-view="settings">
-        <span aria-hidden="true">⚙</span> 设置
-      </button>
-      <button class="model-entry ${state.view === 'model' || state.view === 'config' ? 'active' : ''}" data-action="nav" data-view="model" data-nav-view="model">
-        ${icon('target', 14)} 模型状态<span class="m-state">${configured ? '已配置›' : '未配置›'}</span>
-      </button>
-    </div>`;
-  const si = document.getElementById('ws-search-input');
-  if (si && state.wsSearchOpen && document.activeElement !== si && state.wsSearchFocus) {
-    si.focus();
-    si.setSelectionRange(si.value.length, si.value.length);
-  }
-}
-
 // ---------- 会话页 ----------
 
 function sessionTitle() {
-  if (!state.threadId) return currentProject() ? '开始新会话' : '欢迎使用安妮 ANNIE';
+  if (!state.threadId) return currentProject() ? '新会话' : '欢迎使用安妮 ANNIE';
   const t = state.threads.find((x) => x.id === state.threadId);
   if (t && t.title) return t.title;
   const firstUser = state.messages.find((m) => m.role === 'user');
   if (firstUser && firstUser.content) return firstUser.content;
-  return t && t.preview ? t.preview : `会话 #${state.threadId}`;
+  return t && t.preview ? t.preview : '新会话';
 }
 
 /* ---------- 草稿（按项目/会话/新会话保存） ---------- */
@@ -1913,64 +1813,35 @@ async function openReceipt(turnId, index) {
       <button class="btn" data-action="modal-close">关闭</button>`);
 }
 
-function highlightText(text, q) {
-  const e = esc(text || '');
-  const needle = (q || '').trim();
-  if (!needle) return e;
-  const re = new RegExp('(' + needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'ig');
-  return e.replace(re, '<mark>$1</mark>');
-}
+const openWorkspaceSearch = createWorkspaceSearch({
+  dialog: document.getElementById('workspace-search'), api, esc, icon, navigate: openWorkspaceResult,
+});
 
-async function runSearch(q) {
-  q = (q || '').trim();
-  if (!q) {
-    state.searchResults = null; state.searchLoading = false; state.searchError = '';
-    renderSidebar();
-    return;
-  }
-  state.searchLoading = true; state.searchError = '';
-  renderSidebar();
+async function openWorkspaceResult({ projectId, threadId, messageId }) {
+  state.chatTab = 'chat';
+  state.detailsOpen = false;
+  if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); }
+  switchView('chat');
   try {
-    state.searchResults = await api(`/api/search?q=${encodeURIComponent(q)}&limit=20`);
-  } catch (err) {
-    state.searchResults = null;
-    state.searchError = err.message || '搜索失败';
-  } finally {
-    state.searchLoading = false;
-    if (state.wsSearch.trim() === q) renderSidebar();
-  }
-}
-
-let searchTimer = null;
-function scheduleSearch() {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => runSearch(state.wsSearch), 220);
-}
-
-/* ---------- 搜索（项目名/会话标题/预览，跨项目，命中高亮） ---------- */
-function renderSearchResults() {
-  const q = state.wsSearch.trim();
-  if (!q) return '';
-  if (state.searchLoading) return '<div class="search-results"><div class="tree-empty">正在搜索…</div></div>';
-  if (state.searchError) return `<div class="search-results"><div class="tree-empty">搜索失败：${esc(state.searchError)}<br><button class="btn small" data-action="ws-search-toggle">重试</button></div></div>`;
-  const res = state.searchResults;
-  if (!res) return '';
-  const projects = res.projects || [];
-  const threads = res.threads || [];
-  if (!projects.length && !threads.length) {
-    return '<div class="search-results"><div class="tree-empty">没有匹配的项目或会话</div></div>';
-  }
-  const pHtml = projects.map((p) => `<button class="search-item" data-action="search-open-project" data-id="${esc(p.id)}">
-      ${icon('folder', 13)}<span>${highlightText(p.name, q)}</span><span class="small-text muted">项目</span></button>`).join('');
-  const tHtml = threads.map((t) => `<button class="search-item" data-action="search-open-thread-result"
-      data-thread="${esc(t.id)}" data-project="${esc(t.project_id)}">
-      ${icon('doc', 13)}<span class="search-main"><span class="search-title">${highlightText(t.title || t.preview || `会话 #${t.id}`, q)}</span>
-      <span class="search-snippet">${highlightText(t.snippet || '', q)}</span></span>
-      <span class="small-text muted">${highlightText(t.project_name, q)}</span></button>`).join('');
-  return `<div class="search-results">
-    ${pHtml ? `<div class="search-group">项目</div>${pHtml}` : ''}
-    ${tHtml ? `<div class="search-group">会话</div>${tHtml}` : ''}
-  </div>`;
+    if (projectId !== state.projectId) await selectProject(projectId, threadId);
+    else if (threadId) await selectThread(threadId);
+    if (projectId !== state.projectId || state.view !== 'chat') return;
+    state.expandedProjectId = projectId;
+    renderSidebar();
+    if (!messageId || threadId !== state.threadId) return;
+    const el = document.getElementById(`msg-${messageId}`);
+    if (!el) { toast('未找到原消息，请刷新会话', 'error'); return; }
+    const selection = threadSelection;
+    selection.highlight = messageId;
+    state.followBottom = false;
+    el.scrollIntoView({ block: 'center' });
+    el.classList.add('flash');
+    setTimeout(() => {
+      if (selection !== threadSelection || selection.highlight !== messageId) return;
+      selection.highlight = null;
+      document.getElementById(`msg-${messageId}`)?.classList.remove('flash');
+    }, 1800);
+  } catch (err) { handleApiError(err); }
 }
 
 function clarifyCount() {
@@ -1987,6 +1858,7 @@ function focusSummaryHtml() {
   const focus = mem && mem.items.find((i) => i.kind === 'focus');
   const value = focus && focus.value.task_id != null ? findTaskTitle(focus.value.task_id) : '暂无优先事项';
   const pending = focusPendingClarification();
+  if (focus?.value.task_id == null && !pending) return '';
   return `<div class="focus-summary">
     <span class="focus-star">${icon('star', 18)}</span>
     <div class="focus-main">
@@ -1997,54 +1869,62 @@ function focusSummaryHtml() {
   </div>`;
 }
 
+let lastOnboardForm = '';
 function renderChat() {
   const root = document.getElementById('view-chat');
   const p = currentProject();
+  const previousInput = document.getElementById('composer-input');
+  const caret = previousInput && previousInput === document.activeElement && previousInput.value === state.composerDraft
+    ? [previousInput.selectionStart, previousInput.selectionEnd] : null;
   const box = document.getElementById('messages');
   const prevScroll = box ? box.scrollTop : state.chatScrollTop;
-  const follow = state.followBottom;
+  const follow = state.followBottom && (!threadSelection.loaded || state.prefs.followNew !== false);
   const title = sessionTitle();
   const sendEnabled = !!p && !state.sending && !state.activeTurn && !!state.composerDraft.trim();
   if (needsOnboarding() || state.providersError) {
-    root.innerHTML = `<div class="onboard-overlay">${onboardingHtml()}</div>`;
+    const form = onboardingHtml();
+    if (root.querySelector('.onboard-overlay')
+        && form === lastOnboardForm) return;
+    lastOnboardForm = state.onboarding?.api_key ? '' : form;
+    root.innerHTML = `<div class="onboard-overlay">${form}</div>`;
     return;
   }
   if (!state.projects.length) {
-    root.innerHTML = `
-      <div class="welcome">
-        <div class="wordmark-box"><img src="${WORDMARK}" alt="安妮 ANNIE"></div>
-        <p>安妮 ANNIE 接续你的项目进度：记录任务与决定、澄清歧义、按本地笔记与 Git 记录生成周报。先添加一个本地项目目录开始。</p>
-        <button class="btn-primary-big" data-action="add-project">添加项目</button>
-      </div>`;
+    root.innerHTML = welcomeHtml();
     return;
   }
+  ensureMemoriesCache();
+  const starting = !state.messages.length && !state.events.length && !state.streaming && !state.sending
+    && ![...pendingRequests.values()].some(r => r.threadId === state.threadId);
   root.innerHTML = `
     <div class="chat-page" id="chat-page">
       <div class="chat-head">
-        <div class="chat-path"><span>工作区</span><span class="sep">/</span><span>${esc(p ? p.name : '未选择项目')}</span>
-          ${state.threadStats && state.threadStats.calls ? `<span class="sep">·</span><span>会话 ${esc(state.threadStats.total_tokens)} tok</span>` : ''}</div>
+        <div class="chat-path">${icon('folder', 14)}<span class="path-name">${esc(p ? p.name : '未选择项目')}</span>
+          <span id="session-usage">${esc(threadUsageLabel())}</span></div>
         <div class="chat-title-row">
           <h1 class="chat-title" title="${esc(title)}">${esc(title)}</h1>
-          <button class="details-btn ${state.detailsOpen ? 'active' : ''}" data-action="toggle-details" id="details-toggle" aria-label="项目详情" title="项目详情">项目详情›</button>
+          <button class="details-btn ${state.detailsOpen ? 'active' : ''}" data-action="toggle-details" id="details-toggle" aria-label="项目详情" title="项目详情">${icon('drawer', 15)} 项目详情</button>
         </div>
         <div class="chat-tabs-row" role="tablist">
-          <button class="tab ${state.chatTab === 'chat' ? 'active' : ''}" data-action="chat-tab" data-tab="chat" role="tab" aria-selected="${state.chatTab === 'chat'}">对话</button>
-          <button class="tab ${state.chatTab === 'trace' ? 'active' : ''}" data-action="chat-tab" data-tab="trace" role="tab" aria-selected="${state.chatTab === 'trace'}">轨迹${state.events.length ? `<span class="tab-count">${state.events.length}</span>` : ''}</button>
+          <button class="tab ${state.chatTab === 'chat' ? 'active' : ''}" data-action="chat-tab" data-tab="chat" role="tab" aria-selected="${state.chatTab === 'chat'}">${icon('chat', 15)} 对话</button>
+          <button class="tab ${state.chatTab === 'trace' ? 'active' : ''}" data-action="chat-tab" data-tab="trace" role="tab" aria-selected="${state.chatTab === 'trace'}">${icon('clock', 15)} 轨迹${state.events.length ? `<span class="tab-count">${state.events.length}</span>` : ''}</button>
         </div>
       </div>
       ${state.chatTab === 'chat' ? `
       <div class="chat-body">
-        <div class="messages" id="messages"><div class="msg-col">${focusSummaryHtml()}${renderMessages()}</div></div>
+        <div class="messages ${starting ? 'is-start' : ''}" id="messages"><div class="msg-col">
+          ${starting ? startConversationHtml(state.memories) : focusSummaryHtml() + renderMessages()}
+        </div></div>
         <div class="composer-zone">
           <div class="composer">
-            <textarea id="composer-input" class="composer-input" rows="2"
+            <textarea id="composer-input" class="composer-input" aria-label="消息内容" rows="2"
               placeholder="${p ? '记录进度，或问问项目的下一步…' : '请先添加项目'}"
               ${p ? '' : 'disabled'}>${esc(state.composerDraft)}</textarea>
             <div class="composer-bar">
               <button class="plus-btn" data-action="plus-menu" data-popover aria-label="工具菜单" title="工具菜单">＋</button>
               <button class="model-picker" data-action="picker-open" data-popover aria-label="选择当前模型" title="全应用当前模型">${icon('target', 13)}<span class="m-name">${esc(activeModelLabel())}</span>${icon('chevdown', 12)}</button>
               <button class="model-picker thinking-picker" data-action="thinking-open" data-popover aria-label="选择思考程度" title="思考程度（下一轮生效）">${esc(thinkingLabel())}${icon('chevdown', 12)}</button>
-              <span class="kbd-hint">${state.prefs.sendKey === 'ctrl_enter' ? 'Ctrl+Enter 发送 · Enter 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
+              <span class="kbd-hint">${state.settings.send_key === 'ctrl_enter' ? 'Ctrl+Enter 发送 · Enter 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
               ${state.activeTurn ? `<button class="send-btn stop" data-action="stop-generation" aria-label="停止生成">停止 ■</button>` : `<button class="send-btn" data-action="send-message" aria-label="发送" ${sendEnabled ? '' : 'disabled'}>发送 ${icon('send', 14)}</button>`}
             </div>
           </div>
@@ -2061,19 +1941,21 @@ function renderChat() {
   // 滚动位置：跟随底部则贴底；上翻阅读则保留位置
   const nb = document.getElementById('messages');
   if (nb) {
-    if (follow) nb.scrollTop = nb.scrollHeight;
+    if (threadSelection.highlight) document.getElementById(`msg-${threadSelection.highlight}`)?.classList.add('flash');
+    if (follow && !nb.classList.contains('is-start')) nb.scrollTop = nb.scrollHeight;
     else if (prevScroll != null) nb.scrollTop = Math.min(prevScroll, nb.scrollHeight);
+    if (state.messages.length) threadSelection.loaded = true;
     const jump = document.getElementById('new-msg-jump');
-    if (jump) jump.classList.toggle('hidden', follow);
+    if (jump) jump.classList.toggle('hidden', nb.scrollTop + nb.clientHeight >= nb.scrollHeight - 48);
   }
   const tl = document.getElementById('trace-list');
   if (tl && state.traceScrollTop != null) tl.scrollTop = state.traceScrollTop;
   const ta = document.getElementById('composer-input');
   if (ta) {
     autosizeComposer(ta);
-    if (state.composerFocused && !ta.disabled) {
-      ta.focus();
-      ta.setSelectionRange(ta.value.length, ta.value.length);
+    if ((caret || state.composerFocused) && !ta.disabled && !document.querySelector('dialog[open]')) {
+      ta.focus({ preventScroll: true });
+      ta.setSelectionRange(...(caret || [ta.value.length, ta.value.length]));
     }
   }
   applyCompact();
@@ -2087,14 +1969,12 @@ function autosizeComposer(ta) {
 }
 
 function updateComposerControls() {
-  const btn = document.querySelector('.send-btn');
+  const btn = document.querySelector('[data-action="send-message"]');
   if (btn) btn.disabled = !(currentProject() && !state.sending && state.composerDraft.trim());
 }
 
 function renderMessages() {
-  if (!state.threadId) {
-    return '<div class="empty-tip">选择或新建一个会话开始对话。<br>项目记忆会在会话之间延续。</div>';
-  }
+  if (!state.threadId) return '';
   const details = threadEventDetails();
   const eventByMessage = new Map();
   const requestIds = new Set();
@@ -2106,7 +1986,6 @@ function renderMessages() {
     else orphans.push(item);
   }
   let html = '';
-  if (!state.messages.length) html += '<div class="empty-tip">新会话已就绪。试试「这个项目现在做到哪了」。</div>';
   for (const m of state.messages) {
     const item = eventByMessage.get(m.id);
     if (m.role === 'user') {
@@ -2353,7 +2232,6 @@ function renderTrace() {
 function drawerHtml() {
   const p = currentProject();
   if (!p) return '<div class="empty-tip">尚未选择项目。</div>';
-  ensureMemoriesCache();
   const mem = state.memories;
   const focus = mem && mem.items.find((i) => i.kind === 'focus');
   const recent = mem ? [...mem.items].sort((a, b) => b.valid_from - a.valid_from).slice(0, 5) : [];
@@ -2453,7 +2331,9 @@ function renderMemory() {
 
 /* ---------- 记忆关系图 ---------- */
 
+let graphRequest = 0;
 async function loadMemoryGraph() {
+  const request = ++graphRequest;
   state.graphLoading = true; state.graphError = ''; state.graph = null;
   if (state.view === 'memory' && state.memView === 'graph') renderMemory();
   try {
@@ -2463,11 +2343,12 @@ async function loadMemoryGraph() {
     if (state.graphKind) params.set('kind', state.graphKind);
     if (state.graphQuery) params.set('q', state.graphQuery);
     if (state.graphFocus) params.set('focus', state.graphFocus);
-    state.graph = await api(`/api/memory/graph?${params.toString()}`);
+    const graph = await api(`/api/memory/graph?${params.toString()}`);
+    if (request === graphRequest) state.graph = graph;
   } catch (err) {
-    state.graphError = err.message || '图加载失败';
+    if (request === graphRequest) state.graphError = err.message || '图加载失败';
   } finally {
-    state.graphLoading = false;
+    if (request === graphRequest) state.graphLoading = false;
     if (state.view === 'memory' && state.memView === 'graph') renderMemory();
   }
 }
@@ -2924,7 +2805,7 @@ async function decideReview(id, action, edits) {
   try {
     await api(`/api/review/${id}/decide`, { method: 'POST', body: { action, edits } });
     toast(action === 'reject' ? '已拒绝（相同候选不再复活）' : action === 'edit' ? '已编辑后批准' : '已批准写入', 'success');
-    state.memories = null;
+    invalidateMemories();
     await loadReview();
     await loadProfile();
     if (state.projectId) await loadMemories().catch(() => {});
@@ -2978,7 +2859,9 @@ async function submitReviewEdit() {
 
 async function loadProfile() {
   try {
-    const data = await api(`/api/profile?project_id=${state.projectId || ''}&include_archived=false`);
+    const pid = state.projectId;
+    const data = await api(`/api/profile?project_id=${pid || ''}&include_archived=false`);
+    if (pid !== state.projectId) return;
     state.profileClaims = data.claims || [];
     if (state.view === 'memory' && state.memTab === 'profile') renderMemory();
   } catch (err) { handleApiError(err); }
@@ -3592,6 +3475,7 @@ async function loadProviders() {
 async function loadSettings() {
   try {
     state.settings = await api('/api/settings');
+    if (state.view === 'chat') renderChat();
   } catch (_) { /* 保留默认 */ }
   if (state.view === 'model') renderModel();
 }
@@ -3662,9 +3546,8 @@ function onboardingHtml() {
   const ob = state.onboarding || { template: 'deepseek', base_url: '', api_key: '', error: '', busy: false };
   const tpl = (state.templates || {})[ob.template];
   return `<div class="onboard-card">
-    <div class="brand" style="padding:0 0 10px"><img src="${MASCOT}" alt=""><span class="brand-name">安妮 ANNIE</span></div>
-    <h3>配置模型服务后开始</h3>
-    <p class="muted">选择一个模板或自定义，填写 API Key 保存并自动测试连接。密钥由本机后端加密保存，界面仅显掩码。</p>
+    <div class="onboard-heading"><img src="${MASCOT}" alt=""><div><div class="overline">安妮 ANNIE</div><h3>连接你的模型</h3></div></div>
+    <p class="muted">选择模型服务，保存后将自动测试连接。密钥由本机后端加密保存。你也可以先进入工作区，稍后在设置中配置。</p>
     ${ob.error ? `<div class="error-card" style="margin:8px 0"><div class="err-detail">${esc(ob.error)}</div></div>` : ''}
     <div class="config-form">
       <label class="field"><span>模板</span>
@@ -3910,6 +3793,7 @@ function applyPrefs() {
   const scale = Number(p.fontScale) || 1;
   document.documentElement.style.setProperty('--font-scale', String(scale));
   document.body.style.zoom = scale === 1 ? '' : String(scale);
+  applyResponsive();
   document.body.classList.toggle('font-large', scale > 1.05);
   document.body.classList.toggle('font-small', scale < 0.96);
 }
@@ -3927,7 +3811,10 @@ async function saveBackendSetting(patch) {
 async function loadLearning() {
   if (!state.projectId) { state.learning = null; return; }
   try {
-    state.learning = await api(`/api/memory/analysis?project_id=${state.projectId}&scope=project`);
+    const pid = state.projectId;
+    const data = await api(`/api/memory/analysis?project_id=${pid}&scope=project`);
+    if (pid !== state.projectId) return;
+    state.learning = data;
   } catch (_) { state.learning = null; }
   if (state.view === 'memory') renderMemory();
 }
@@ -4064,7 +3951,9 @@ document.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 document.addEventListener('keydown', (e) => {
+  if (document.getElementById('workspace-search').open) return;
   if (!state.graphFocus || state.view !== 'memory' || state.memView !== 'graph') return;
+  if (e.target.matches('input, textarea, select, [contenteditable]')) return;
   if (e.key === 'Enter' || e.key === ' ') {
     const el = document.querySelector(`[data-action="graph-node"][data-node-id="${CSS.escape(state.graphFocus)}"]`);
     if (el) { e.preventDefault(); renderMemory(); }
@@ -4123,9 +4012,7 @@ async function doDeleteThread() {
     state.deleteThreadId = null;
     state.threads = state.threads.filter((t) => t.id !== tid);
     if (state.threadId === tid) {
-      closeThreadStream();
-      state.threadId = null;
-      state.messages = []; state.events = []; state.turns = []; state.threadStats = null;
+      activateThread(null);
       state.threadModelPref = null;
     }
     renderSidebar();
@@ -4376,7 +4263,7 @@ const actions = {
     { label: '添加项目', action: 'add-project', icon: icon('addproj', 14) },
   ]),
   'refresh-thread': async () => {
-    try { await refreshThread(); await loadThreads(); loadRunningReports(); toast('会话已刷新', 'success'); }
+    try { await refreshThread(); await loadThreads(); toast('会话已刷新', 'success'); }
     catch (err) { handleApiError(err); }
   },
   'toggle-details': () => {
@@ -4423,7 +4310,7 @@ const actions = {
     if (jump) jump.classList.add('hidden');
   },
   'copy-code': async (el) => {
-    const text = codeSnippets[Number(el.dataset.codeIndex)] || '';
+    const text = el.closest('.code-block')?.querySelector('pre code')?.textContent || '';
     toast(await copyText(text) ? '已复制代码' : '复制失败', 'success');
   },
   'copy-message': async (el) => {
@@ -4436,11 +4323,15 @@ const actions = {
     if (item) pushModal('事件详情与来源', eventDetailStaticHtml(item));
   },
   'locate-event': (el) => locateEvent(Number(el.dataset.eventId)),
-  'ws-search-toggle': () => {
-    state.wsSearchOpen = !state.wsSearchOpen;
-    state.wsSearchFocus = state.wsSearchOpen;
-    if (!state.wsSearchOpen) state.wsSearch = '';
-    renderSidebar();
+  'ws-search-toggle': () => openWorkspaceSearch(currentProject()),
+  'quick-prompt': (el) => {
+    const input = document.getElementById('composer-input');
+    if (!input) return;
+    const prompt = el.dataset.prompt;
+    input.value = input.value ? input.value.trimEnd() + '\n' + prompt : prompt;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
   },
   'select-project-tree': async (el) => {
     const pid = Number(el.dataset.id);
@@ -4452,8 +4343,7 @@ const actions = {
     }
     try {
       await selectProject(pid);
-      state.expandedProjectId = pid;
-      renderSidebar();
+      if (state.projectId === pid) renderSidebar();
     } catch (err) { handleApiError(err); }
     if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); }
   },
@@ -4461,6 +4351,8 @@ const actions = {
     try {
       switchView('chat');
       const t = await createThread();
+      if (state.threadId !== t.id) return;
+      if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); }
       state.expandedProjectId = state.projectId;
       state.threadModelPref = null;
       state.chatTab = 'chat';
@@ -4491,25 +4383,6 @@ const actions = {
   'rename-thread-submit': () => submitThreadRename(),
   'delete-thread': (el) => confirmDeleteThread(Number(el.dataset.id)),
   'delete-thread-confirm': () => doDeleteThread(),
-  'search-open-project': async (el) => {
-    try { await selectProject(Number(el.dataset.id)); state.expandedProjectId = state.projectId; renderSidebar(); }
-    catch (err) { handleApiError(err); }
-  },
-  'search-open-thread': async (el) => {
-    try { switchView('chat'); await selectThread(Number(el.dataset.id)); }
-    catch (err) { handleApiError(err); }
-  },
-  'search-open-thread-result': async (el) => {
-    try {
-      const projectId = Number(el.dataset.project);
-      if (projectId !== state.projectId) await selectProject(projectId);
-      switchView('chat');
-      await selectThread(Number(el.dataset.thread));
-      state.wsSearch = ''; state.wsSearchOpen = false; state.wsSearchFocus = false;
-      state.searchResults = null;
-      renderSidebar();
-    } catch (err) { handleApiError(err); }
-  },
   'locate-report-source': (el) => {
     state.reportFocusRef = el.dataset.sourceId;
     renderReport();
@@ -4629,11 +4502,6 @@ const actions = {
   'run-delete-confirm': () => doDeleteRun(),
   'model-check': () => runModelCheck(),
   'model-refresh': () => { loadModelStatus().catch(handleApiError); loadProviders(); },
-  'more-menu': (el) => showPopover(el, [
-    { label: '设置', action: 'nav', view: 'settings', icon: '⚙' },
-    { label: '消费计量', action: 'nav', view: 'usage', icon: icon('doc', 14) },
-    { label: '模型状态', action: 'nav', view: 'model', icon: icon('target', 14) },
-  ]),
   'mem-tab': (el) => {
     state.memTab = el.dataset.tab;
     renderMemory();
@@ -4675,6 +4543,10 @@ const actions = {
   'set-font': (el) => { state.prefs.fontScale = Number(el.dataset.scale); persistPrefs(); applyPrefs(); renderSettings(); },
   'toggle-pref': (el) => {
     const k = el.dataset.key;
+    if (k === 'streaming') {
+      saveBackendSetting({ streaming: state.settings.streaming === 'on' ? 'off' : 'on' });
+      return;
+    }
     state.prefs[k] = !state.prefs[k];
     persistPrefs(); applyPrefs(); renderSettings();
     if (state.view === 'chat') renderChat();
@@ -4825,12 +4697,6 @@ document.addEventListener('input', (e) => {
     saveDraft(e.target.value);
     autosizeComposer(e.target);
     updateComposerControls();
-  } else if (e.target.id === 'ws-search-input') {
-    state.wsSearch = e.target.value;
-    state.wsSearchFocus = true;
-    state.searchResults = null;
-    renderSidebar();
-    scheduleSearch();
   } else if (e.target.id === 'mem-query') {
     state.memQuery = e.target.value;
     const pos = e.target.selectionStart;
@@ -4859,6 +4725,13 @@ document.addEventListener('focusout', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  if (document.getElementById('workspace-search').open) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !e.isComposing && !modalStack.length) {
+    e.preventDefault();
+    closePopover();
+    openWorkspaceSearch(currentProject());
+    return;
+  }
   if (e.target.id === 'composer-input' && e.key === 'Enter' && !e.shiftKey
       && !e.isComposing && e.keyCode !== 229) {
     const ctrl = state.settings.send_key === 'ctrl_enter';
@@ -4971,20 +4844,13 @@ async function init() {
   loadThinking();
   applyPrefs();
   if (BRIDGE && BRIDGE.getPreferences) {
-    BRIDGE.getPreferences().then((p) => {
-      if (p) { state.prefs = { ...state.prefs, ...p }; applyPrefs(); }
-    }).catch(() => {});
+    const prefs = await BRIDGE.getPreferences().catch(() => null);
+    if (prefs) { state.prefs = { ...state.prefs, ...prefs }; applyPrefs(); }
   }
   try {
     await loadProjects();
-    if (state.projectId) await loadThreads();
-    if (state.projectId) {
-      let last = null;
-      try { last = Number(localStorage.getItem('annie.lastThread') || 0); } catch (_) { last = 0; }
-      const target = last && state.threads.some((t) => t.id === last)
-        ? last : (state.threads[0] ? state.threads[0].id : null);
-      if (target && state.prefs.restoreLast !== false) await selectThread(target);
-    }
+    loadDraft();
+    if (state.projectId) await loadThreads({ restore: state.prefs.restoreLast !== false });
   } catch (err) {
     toast('初始化失败：' + (err.message || '无法连接本地后端'), 'error');
   }
@@ -4994,7 +4860,6 @@ async function init() {
   loadCatalog();
   loadSettings().then(() => { if (state.view === 'settings') renderSettings(); });
   loadReview();
-  loadRunningReports();
   loadLearning().catch(() => {});
   renderCurrentView();
   if (requestedInitialView !== 'chat') switchView(requestedInitialView);

@@ -7,7 +7,7 @@
 <p align="center"><i>跨会话接续项目进度，让每一次更新都有来源</i></p>
 
 <p align="center">
-  <a href="#"><img src="https://img.shields.io/badge/source-0.2.6-brightgreen" alt="source 0.2.6"></a>
+  <a href="#"><img src="https://img.shields.io/badge/source-0.2.7-brightgreen" alt="source 0.2.7"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-orange" alt="license MIT"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="python 3.11+"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/electron-33-9cf" alt="electron 33"></a>
@@ -29,6 +29,7 @@
   <a href="#快速开始">源码运行</a> ·
   <a href="CHANGELOG.md#026---2026-12-09">0.2.6 发布说明</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="docs/assets/annie-demo-0.2.7.mp4">演示视频（跨会话记忆）</a> ·
   <a href="docs/assets/annie-demo-0.2.6.mp4">演示视频（无声）</a>
 </p>
 
@@ -37,6 +38,13 @@
 **ANNIE（安妮）** 是一个桌面端的本地优先个人项目 Agent。它由 Electron 原生外壳和运行在**本机**的 FastAPI + LangGraph 服务组成：会话、长期记忆、周报产物都保存在本地 SQLite 与本地输出目录，**不依赖云端账号**。模型推理由你配置的 OpenAI 兼容服务提供；模型不可用时，项目、记忆与已有周报仍完全可用。
 
 它从你**明确说出**的任务、变更、决定与周报偏好中提取结构化更新，将可靠且有原话证据的信息**自动保存为版本化记忆**；对象或意图不明确时保留待澄清卡片、先保存可独立确认的部分，补答后关联原问题关闭。每个版本可追溯到聊天原话或面板操作；重复请求按 `request_id` 复用回执，旧版本提交返回冲突与最新值。周报由主 Agent 加载 Skill、委托资料 Agent 读取项目内笔记与 Git 记录取证，结论附可定位引用，导出为本地 Markdown。API Key 只由本地后端读取，**不进入渲染进程、提示词、日志或报告**。
+
+## 工作区操作（源码版）
+
+- 按 **Ctrl + K** 搜索项目、会话标题和消息正文。可切换到当前项目，用方向键选择，Enter 打开，Esc 关闭。每个会话显示最近一条匹配的消息，点击后定位到原文。
+- 新会话显示项目优先事项、已完成任务比例和阻塞项数量。进度统计排除已取消、已归档的任务。记录进展和规划下一步会向草稿末尾添加提示，确认后再发送。
+- 桌面端按项目记住上次会话。关闭「设置 → 启动恢复上次会话」后启动时打开空白输入区，首次发送时创建会话。
+- Windows 开发环境可用 `pwsh -File tests/workspace_smoke.ps1` 检查工作区。测试使用独立浏览器配置和模拟接口，不调用模型。默认使用 Edge，其他 Chromium 浏览器可通过 `-Browser` 指定路径。
 
 ## 长期记忆 V1
 

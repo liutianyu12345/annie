@@ -552,6 +552,40 @@ function registerIpc() {
   // 配置页：只回脱敏值，绝不回明文密钥
   ipcMain.handle('continuum:get-preferences', () => readPreferences());
 
+ipcMain.handle('continuum:capture', async (_event, name) => {
+  const dir = process.env.CONTINUUM_SNAPSHOT_DIR;
+  if (!dir || !mainWindow || mainWindow.isDestroyed()) return false;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      mainWindow.show();
+      mainWindow.focus();
+      mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    } catch (_) { /* ignore */ }
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const image = await mainWindow.webContents.capturePage();
+      const png = image.toPNG();
+      if (png && png.length > 1000) {
+        fs.writeFileSync(path.join(dir, `${String(name || 'shot')}.png`), png);
+        try { mainWindow.setAlwaysOnTop(false); } catch (_) { /* ignore */ }
+        return true;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    try { mainWindow.setAlwaysOnTop(false); } catch (_) { /* ignore */ }
+    fs.writeFileSync(path.join(dir, `capture-error-${Date.now()}.txt`),
+      'empty png after retries');
+    return false;
+  } catch (err) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `capture-error-${Date.now()}.txt`), String(err.message));
+    } catch (_) { /* ignore */ }
+    console.error('snapshot failed:', err.message);
+    return false;
+  }
+});
+
 ipcMain.handle('continuum:set-preferences', (_event, patch) => {
   const prefs = writePreferences(patch);
   applyPreferences(prefs);

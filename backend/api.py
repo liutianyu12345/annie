@@ -13,6 +13,7 @@ from . import analysis, graph, memory_service as ms, profile, review
 from .agents import run_chat
 from .errors import ServiceError
 from .schemas import ChatRequest, MemoryPatch, ProjectCreate
+from .workspace_search import search_workspace
 
 router = APIRouter()
 
@@ -191,14 +192,15 @@ def get_messages(request: Request, thread_id: int):
         events.append(pub)
     turns = [dict(r) for r in conn.execute(
         "SELECT * FROM turns WHERE thread_id=? ORDER BY id", (thread_id,))]
+    usage, stats = request.app.state.metering.thread_usage(thread_id, turns)
     out_turns = []
     for t in turns:
         pub = _turn_public(t)
-        pub["usage"] = request.app.state.metering.turn_usage(t["id"])
+        pub["usage"] = usage.get(t["id"])
         out_turns.append(pub)
     return {"thread": _thread_public(request, ms.get_thread(conn, thread_id)),
             "messages": messages, "events": events, "turns": out_turns,
-            "stats": request.app.state.metering.stats(thread_id)}
+            "stats": stats}
 
 
 async def _run_turn(app, thread_id: int, turn_id: int, attempt_id: str):
@@ -436,11 +438,11 @@ async def thread_events(request: Request, thread_id: int):
         q = app.state.bus.subscribe(key)
         try:
             conn = app.state.conn
-            active = app.state.active_replies.get(
-                _latest_active_turn(conn, thread_id))
+            turn_id = _latest_active_turn(conn, thread_id)
+            active = app.state.active_replies.get(turn_id)
             snap = {"type": "snapshot",
                     "review_pending": review.pending_count(conn),
-                    "active": active,
+                    "active": {**active, "turn_id": turn_id} if active else None,
                     "turns": [dict(r) for r in conn.execute(
                         "SELECT id, status, attempt_id, reply_message_id FROM turns "
                         "WHERE thread_id=? ORDER BY id DESC LIMIT 5", (thread_id,))]}
@@ -475,50 +477,9 @@ def get_memories(request: Request, project_id: int, at: int | None = None,
                             include_archived=include_archived)
 
 
-def _snippet(text: str, q: str, width: int = 60) -> str:
-    text = (text or "").replace("\n", " ")
-    pos = text.lower().find(q.lower())
-    if pos < 0:
-        return text[:width]
-    start = max(0, pos - width // 2)
-    end = min(len(text), pos + len(q) + width // 2)
-    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
-
-
 @router.get("/api/search")
-def search(request: Request, q: str = "", limit: int = 20):
-    q = (q or "").strip()
-    if not q:
-        return {"query": q, "projects": [], "threads": []}
-    conn = _conn(request)
-    like = f"%{q}%"
-    limit = max(1, min(limit, 50))
-    projects = [dict(r) for r in conn.execute(
-        "SELECT id, name FROM projects WHERE deleted_at IS NULL AND name LIKE ? "
-        "ORDER BY name LIMIT ?",
-        (like, limit))]
-    rows = conn.execute(
-        """SELECT t.id, t.project_id, t.title, p.name AS project_name,
-                  (SELECT content FROM messages m WHERE m.thread_id=t.id
-                   ORDER BY m.id ASC LIMIT 1) AS preview
-           FROM threads t JOIN projects p ON p.id=t.project_id
-           WHERE p.deleted_at IS NULL AND t.deleted_at IS NULL AND (t.title LIKE ?
-                 OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id=t.id
-                            AND m.content LIKE ?))
-           ORDER BY t.id DESC LIMIT ?""", (like, like, limit)).fetchall()
-    threads = []
-    for r in rows:
-        d = dict(r)
-        preview = d.get("preview") or ""
-        if q.lower() not in (d.get("title") or "").lower() \
-                and q.lower() not in preview.lower():
-            hit = conn.execute(
-                "SELECT content FROM messages WHERE thread_id=? AND content LIKE ? "
-                "ORDER BY id LIMIT 1", (d["id"], like)).fetchone()
-            preview = hit["content"] if hit else preview
-        d["snippet"] = _snippet(preview, q)
-        threads.append(d)
-    return {"query": q, "projects": projects, "threads": threads}
+def search(request: Request, q: str = "", limit: int = 20, project_id: int | None = None):
+    return search_workspace(_conn(request), q, limit, project_id)
 
 
 @router.post("/api/projects/{project_id}/memories", status_code=201)
@@ -796,7 +757,7 @@ def get_settings(request: Request):
     out = {k: d.get(k, v) for k, v in SETTINGS_DEFAULTS.items()}
     out["data_dir"] = str(request.app.state.data_dir)
     out["exports_dir"] = str(request.app.state.exports_dir)
-    out["version"] = "0.2.0"
+    out["version"] = "0.2.7"
     return out
 
 
@@ -817,7 +778,7 @@ def put_settings(request: Request, body: dict):
     out = {k: d.get(k, v) for k, v in SETTINGS_DEFAULTS.items()}
     out["data_dir"] = str(request.app.state.data_dir)
     out["exports_dir"] = str(request.app.state.exports_dir)
-    out["version"] = "0.2.0"
+    out["version"] = "0.2.7"
     return out
 
 

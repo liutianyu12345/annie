@@ -54,6 +54,11 @@ def chat_response(payload: dict) -> dict:
         return {"updates": [], "profile_claims": [
             {"dimension": "fact", "claim_key": "review-demo",
              "text": "待审核演示偏好", "evidence": msg, "confidence": "medium"}]}
+    if "Python 新手" in msg or "学习 Python" in msg:
+        return {"updates": [], "profile_claims": [
+            {"dimension": "experience", "claim_key": "python-level",
+             "text": "Python 新手，正在学习 Python", "evidence": msg,
+             "confidence": "high", "sensitive": False, "scope": "personal"}]}
     if "限流演示" in msg:
         return {"updates": [
             {"kind": "task", "item_key": "rate-demo", "value": {"title": "限流演示"},
@@ -145,7 +150,15 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         out = {"__text": "已记录限流演示任务。"}
                 else:
-                    if "学习 Python" in msg:
+                    if "出几个" in msg and "Python" in msg:
+                        out = {"__text": (
+                            "你是 Python 新手，先从基础题开始，不用急着写复杂项目：\n\n"
+                            "1. 变量与类型：交换 a、b 两个变量的值，再用 print 输出。\n"
+                            "2. 列表：把 [3, 1, 3, 2, 1] 去重并保持原顺序。\n"
+                            "3. 字符串：统计一句英文里每个字符出现的次数。\n"
+                            "4. 循环：打印 1 到 100 之间所有偶数的和。\n\n"
+                            "建议先做第 1、2 题，做完把代码发给我，我按你的写法讲。")}
+                    elif "学习 Python" in msg:
                         out = {"__text": "Python 挺适合边学边写。你现在在学哪一块？我可以按你的进度给个小练习。"}
                     else:
                         out = {"__text": "收到。"}

@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS model_calls (
 
 CREATE INDEX IF NOT EXISTS idx_turns_thread ON turns (thread_id);
 CREATE INDEX IF NOT EXISTS idx_review_status ON memory_review (status);
+CREATE INDEX IF NOT EXISTS idx_calls_turn ON model_calls (turn_id);
 CREATE INDEX IF NOT EXISTS idx_calls_thread ON model_calls (thread_id);
 CREATE INDEX IF NOT EXISTS idx_calls_created ON model_calls (created_at);
 

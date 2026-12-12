@@ -6,6 +6,7 @@
         content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*; img-src 'self' data:;">
   <title>安妮 ANNIE</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="workspace.css">
 </head>
 <body>
   <div class="app-root">
@@ -22,7 +23,7 @@
     <div id="backend-banner" class="backend-banner hidden"></div>
     <div class="workspace">
       <aside class="sidebar" id="sidebar" aria-label="工作区"></aside>
-      <div id="sidebar-scrim" class="sidebar-scrim hidden" data-action="toggle-sidebar"></div>
+      <div id="sidebar-scrim" class="sidebar-scrim" data-action="toggle-sidebar"></div>
       <main class="main" id="main">
         <section id="view-chat" class="view"></section>
         <section id="view-memory" class="view hidden"></section>
@@ -37,6 +38,10 @@
   <div id="toast-root" class="toast-root"></div>
   <div id="modal-root" class="modal-root hidden"></div>
   <div id="popover-root" class="popover-root hidden"></div>
+  <dialog id="workspace-search" aria-label="搜索工作区"></dialog>
+  <script src="workspace-search.js"></script>
+  <script src="workspace-view.js"></script>
+  <script src="chat-stream.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

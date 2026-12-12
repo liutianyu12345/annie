@@ -1,6 +1,4 @@
-/* 安妮 ANNIE 桌面端样式：双主题（浅色默认 + prefers-color-scheme: dark 覆盖）。
- * 配色严格取《安妮ANNIE前端设计实施文档》表；全部语义变量，无字面颜色残留
- * （悬停、横幅、覆盖层、代码块、滚动条均走变量）。渐变仅用于优先事项摘要。 */
+/* ANNIE 共享主题与各功能页面。桌面端由 nativeTheme 同步系统深浅色。 */
 :root {
   color-scheme: light;
   --menu: #F2ECFA;
@@ -32,11 +30,18 @@
   --scroll: #C9B8E0;
   --scrim: rgba(37, 26, 53, .35);
   --shadow: rgba(37, 26, 53, .18);
+  --line: var(--divider);
+  --chip: var(--panel-accent);
+  --input-bg: var(--panel);
+  --ok: var(--ok-text);
+  --warn: var(--warn-text);
+  --danger: var(--err-text);
+  --primary-weak: var(--selected-bg);
   --side-w: 248px;
   --col-w: 820px;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme=light]) {
     color-scheme: dark;
     --menu: #191426;
     --side: #1B1529;
@@ -88,7 +93,7 @@ svg { color: var(--muted); }
 .side-nav-item.active svg, .icon-btn.active svg { color: var(--link); }
 
 /* ---------- 根布局：菜单(40) + 条件横幅 + 剩余工作区 ---------- */
-.app-root { display: flex; flex-direction: column; height: 100vh; }
+.app-root { display: flex; flex-direction: column; height: 100%; }
 .titlebar {
   height: 40px; flex: none; display: flex; align-items: center;
   background: var(--menu); -webkit-app-region: drag; padding-left: 6px; user-select: none;
@@ -149,12 +154,6 @@ svg { color: var(--muted); }
 }
 .ws-icon-btn:hover { background: var(--hover); color: var(--text); }
 .ws-icon-btn.active { color: var(--link); }
-.ws-search { padding: 0 12px 6px; flex: none; }
-.ws-search input {
-  width: 100%; height: 30px; background: var(--panel); border: 1px solid var(--control-border);
-  border-radius: 8px; color: var(--text); padding: 0 10px; font-size: 13px; outline: none;
-}
-.ws-search input:focus { border-color: var(--primary); }
 .ws-tree { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 0 8px; }
 .tree-project-row {
   height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 12px 0 16px;

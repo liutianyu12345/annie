@@ -369,11 +369,14 @@ def test_search_across_projects_and_manual_memory(env):
     root2.mkdir()
     p2 = run(c.post("/api/projects", json={"name": "项目二", "root_path": str(root2)})).json()
     t2 = run(c.post(f"/api/projects/{p2['id']}/threads")).json()
-    ms_receive(conn, t2["id"], "Python 导出脚本先放着")
+    received = ms_receive(conn, t2["id"], "Python 导出脚本先放着")
     # 跨项目搜索：项目名、会话内容
     s = run(c.get("/api/search?q=Python")).json()
     ids = {x["id"] for x in s["threads"]}
     assert t["id"] in ids and t2["id"] in ids
+    scoped = run(c.get("/api/search", params={"project_id": p2["id"], "q": "python"})).json()
+    assert [row["id"] for row in scoped["threads"]] == [t2["id"]]
+    assert scoped["threads"][0]["message_id"] == received["message_id"]
     assert any(x["name"] == "项目二" for x in run(c.get("/api/search?q=项目二")).json()["projects"])
     # 手动添加项目任务
     r = run(c.post(f"/api/projects/{p['id']}/memories",
@@ -566,3 +569,40 @@ def test_report_status_always_readable_during_run(env, tmp_path):
         assert "完成" in f.json()["markdown"] or "已" in f.json()["markdown"]
         await c.aclose()
     run(_())
+
+
+def test_messages_batch_usage_by_turn(env):
+    app, _, _ = env
+    client, project, thread = setup(env)
+    conn = app.state.conn
+    meter = app.state.metering
+    other = ms.create_thread(conn, project["id"])
+    for i, tid in enumerate([thread["id"], thread["id"], other["id"]]):
+        turn = conn.execute(
+            """INSERT INTO turns (thread_id, request_id, status, created_at, updated_at)
+               VALUES (?, ?, 'judged', 0, 0)""", (tid, rid())).lastrowid
+        if i == 0:
+            first_turn_id = turn
+        if i == 1:
+            continue
+        for role in ("reply", "judge"):
+            meter.record(role=role, model=role, turn_id=turn, thread_id=tid,
+                         usage={"input_tokens": 6, "total_tokens": 8}, seconds=0.1)
+    meter.record(role="reply", model="legacy", turn_id=first_turn_id,
+                 usage=None, seconds=0.5)
+    meter.record(role="reply", model="unassigned", thread_id=thread["id"],
+                 usage={"total_tokens": 12}, seconds=0.2)
+    queries = []
+    conn.set_trace_callback(queries.append)
+    try:
+        response = messages(client, thread["id"])
+        turns = response["turns"]
+    finally:
+        conn.set_trace_callback(None)
+        run(client.aclose())
+    assert sum("model_calls" in sql for sql in queries) == 1
+    assert response["stats"] == meter.stats(thread["id"])
+    assert len(turns) == 2
+    assert turns[0]["usage"] == meter.turn_usage(turns[0]["id"])
+    assert turns[0]["usage"]["total_tokens"] == 16
+    assert turns[1]["usage"] is None

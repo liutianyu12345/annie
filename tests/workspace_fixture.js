@@ -149,6 +149,27 @@ async function exerciseWorkspace() {
   complete();
   await pending;
   check(state.threadId === 3 && !state.activeTurn && !state.streaming, '迟到的回执不能启动其他会话的生成状态');
+
+  // 首次从记忆回执进入关系图，只应发起一次聚焦请求。
+  const graphRequests = [];
+  window.fetch = (url, options) => {
+    const endpoint = new URL(url);
+    if (endpoint.pathname !== '/api/memory/graph') return fetchData(url, options);
+    graphRequests.push(endpoint.searchParams.get('focus'));
+    return new Response(JSON.stringify({
+      nodes: [{id:'memory:2', type:'memory', kind:'task', status:'active',
+        title:'实现消息定位', meta:{item_id:2}}], edges:[],
+    }));
+  };
+  state.turns = [{id:88, receipts:[{type:'memory', item_id:2, text:'实现消息定位'}]}];
+  await openReceipt(88, 0);
+  document.querySelector('[data-action="graph-locate"]').click();
+  await pause(50);
+  check(graphRequests.length === 1 && graphRequests[0] === 'memory:2', '关系图仅请求一次');
+  check(document.querySelector('.graph-detail h3')?.textContent === '实现消息定位', '回执定位记忆节点');
+  document.querySelector('[data-action="graph-refresh"]').click();
+  await pause(50);
+  check(graphRequests.length === 2, '仍可手动刷新关系图');
 }
 exerciseWorkspace().then(() => document.body.dataset.check = 'passed')
   .catch(err => { document.body.dataset.check = 'failed ' + err.message; });

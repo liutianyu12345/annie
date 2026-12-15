@@ -268,8 +268,10 @@ def _ensure_columns(conn, table: str, columns: dict[str, str]) -> None:
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
+    # FastAPI 的同步接口会跨线程共用连接。并发读取同一条缓存语句时，
+    # Python 3.13 的 sqlite3 可能漏读或返回错误的行，导致已有事件被误判为不存在。
     conn = sqlite3.connect(str(db_path), timeout=30, isolation_level=None,
-                           check_same_thread=False)
+                           check_same_thread=False, cached_statements=0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")

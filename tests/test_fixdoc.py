@@ -429,6 +429,39 @@ def test_project_delete_soft_and_restore(env):
 
 # ---------- 记忆关系图 / 手动关联 ----------
 
+def test_concurrent_receipt_graph_and_memory_reads(env):
+    app, _, _ = env
+    c, p, t = setup(env)
+    conn = app.state.conn
+    pid = p["id"]
+    for key in ("import", "timeline", "share"):
+        recv = ms_receive(conn, t["id"], f"记录任务 {key}")
+        result = ms.commit_changes(conn, recv["event"]["id"], pid, [
+            {"kind": "task", "item_key": key, "value": {"title": key}},
+        ])
+    focus = f"memory:{result['applied'][0]['item_id']}"
+    graph = f"/api/memory/graph?scope=project&project_id={pid}&expand=1&focus={focus}"
+    memories = f"/api/projects/{pid}/memories?include_archived=false"
+
+    async def check_reads():
+        try:
+            # 以串行响应为基准，同时检查 404、缺行和来源错配。
+            expected = {}
+            for path in (graph, memories):
+                expected[path] = (await c.get(path)).raise_for_status().json()
+            assert expected[graph]["focus"] == focus
+            assert len(expected[memories]["items"]) == 3
+            paths = (graph, memories, graph, memories)
+            for _ in range(12):
+                responses = await asyncio.gather(*(c.get(path) for path in paths))
+                for path, response in zip(paths, responses):
+                    assert response.raise_for_status().json() == expected[path]
+        finally:
+            await c.aclose()
+
+    run(check_reads())
+
+
 def test_memory_graph_and_manual_relations(env):
     app, fake, root = env
     c, p, t = setup(env)

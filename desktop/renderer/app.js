@@ -1560,12 +1560,12 @@ function switchView(view) {
     document.getElementById(`view-${v}`).classList.toggle('hidden', v !== view);
   });
   renderCurrentView();
+  if (view === 'memory' && state.memView === 'graph') loadMemoryGraph();
   if (view === 'memory' && state.projectId) {
     loadMemories().catch(handleApiError);
     loadReview();
     loadProfile();
     loadLearning().catch(() => {});
-    if (state.memView === 'graph') loadMemoryGraph();
   }
   if (view === 'report' && state.projectId) loadRuns().catch(handleApiError);
   if (view === 'model') { loadModelStatus().catch(handleApiError); loadProviders(); }
@@ -2354,13 +2354,11 @@ async function loadMemoryGraph() {
 }
 
 function memoryGraphHtml() {
-  if (state.graphLoading) return '<div class="empty-tip">正在加载记忆关系图…</div>';
   if (state.graphError) {
     return `<div class="empty-tip">关系图加载失败：${esc(state.graphError)}<br>
       <button class="btn small" data-action="graph-refresh">重试</button></div>`;
   }
-  if (!state.graph) {
-    loadMemoryGraph();
+  if (state.graphLoading || !state.graph) {
     return '<div class="empty-tip">正在加载记忆关系图…</div>';
   }
   const g = state.graph;
@@ -4467,7 +4465,6 @@ const actions = {
     state.memView = 'graph';
     state.graphFocus = `${type}:${el.dataset.id}`;
     switchView('memory');
-    loadMemoryGraph();
   },
   'mem-filter': (el) => {
     state.memFilter = el.dataset.filter;

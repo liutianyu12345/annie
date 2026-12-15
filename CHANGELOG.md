@@ -12,9 +12,9 @@
 - 流式增量按帧合并更新，优化重复绘制；会话用量改为批量读取。
 - 后端 86 项自动化测试、前端 7 个隔离浏览器场景通过。
 - NSIS exe 与 Windows 本地备用 MSI 安装包均已生成：`ANNIE-Setup-0.2.7.exe`（118.3 MiB）通过静默安装与应用/内置后端启动冒烟；MSI 内嵌 989 个文件逐一校验，Windows Installer 数据库加载和成本计算通过。
-- 演示视频：跨会话记住「Python 新手」并在新会话按水平出题，无声、中文字幕。
+- 演示视频（58s，1080p，含讲解音频与章节字幕）：记忆回执核对任务版本与聊天原文、周报生成与引用核对等进度演示。
 
-- **分发**：安装包通过 [GitHub Release v0.2.7](https://github.com/liutianyu12345/annie/releases/tag/v0.2.7) 附件分发（`ANNIE-Setup-0.2.7.exe`，118.3 MiB；SHA-256 `ab81b219fc74e40ea1e010aee0fbf3cbd5cefe42b0a3f35e3458244ebad3bb0d`）；演示视频 [annie-demo-0.2.7.mp4](docs/assets/annie-demo-0.2.7.mp4)（18s，无声中文字幕）。
+- **分发**：安装包通过 [GitHub Release v0.2.7](https://github.com/liutianyu12345/annie/releases/tag/v0.2.7) 附件分发（`ANNIE-Setup-0.2.7.exe`，118.3 MiB；SHA-256 `ab81b219fc74e40ea1e010aee0fbf3cbd5cefe42b0a3f35e3458244ebad3bb0d`）；演示视频 [annie-progress-demo.mp4](docs/assets/annie-progress-demo.mp4)（58s，1080p，含讲解音频与章节字幕）。
 
 ## 0.2.6 - 2026-12-09
 

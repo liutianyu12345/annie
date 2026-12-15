@@ -29,8 +29,8 @@
   <a href="#快速开始">源码运行</a> ·
   <a href="CHANGELOG.md#026---2026-12-09">0.2.6 发布说明</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
-  <a href="docs/assets/annie-demo-0.2.7.mp4">演示视频（跨会话记忆）</a> ·
-  <a href="docs/assets/annie-demo-0.2.6.mp4">演示视频（无声）</a>
+  <a href="docs/assets/annie-progress-demo.mp4">演示视频（进度演示）</a> ·
+  <a href="docs/assets/annie-demo-0.2.6.mp4">旧版演示（无声）</a>
 </p>
 
 ---

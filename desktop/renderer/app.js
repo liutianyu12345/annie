@@ -221,17 +221,21 @@ const state = {
   sending: false,
   composerDraft: '',
   composerFocused: false,
+  skipTurnMemory: false,
   memories: null,
   runs: [],
   selectedRunId: null,
   runDetail: null,
   runFile: null,
+  runError: '',
+  runFileError: '',
   reportStart: defaultWeek()[0],
   reportEnd: defaultWeek()[1],
-  generateRequestId: null,
-  reportBusy: false,
+  reportPreview: null,
   modelStatus: null,
   modelCheck: null,
+  modelCheckTarget: null,
+  modelConfigRevision: 0,
   modelChecking: false,
   modelConfig: null, // {base_url, model, keyMasked, configured}（脱敏）
   configSaving: false,
@@ -249,7 +253,9 @@ const state = {
   reviewItems: [],
   reviewPending: 0,
   profileClaims: [],
-  memTab: 'items', // items | review | profile
+  reviewScope: 'project',
+  reviewTarget: null,
+  reviewError: '',
   contextMonitor: null, // {injected, not_recalled}
   usage: { day: [], model: [], calls: [], prices: {}, loaded: false, showCalls: false, from: '', to: '' },
   providerForm: null, // 编辑中的 provider 表单（api_key 瞬态）
@@ -276,7 +282,7 @@ const state = {
   streaming: null, // {turn_id, attempt_id, text, seq}
   drafts: {}, // threadId|new -> {text, version}
   prefs: { theme: 'system', fontScale: 1, sendKey: 'enter', followNew: true,
-           restoreLast: true, showUsage: true },
+           restoreLast: true, showUsage: true, projectReminders: false },
   settingsLoaded: false,
   learning: null,
   threadMenuOpen: null,
@@ -284,8 +290,11 @@ const state = {
   memQuery: '',
   memoriesArchived: null,
   memAdd: { scope: 'project', kind: 'task', dimension: 'preference' },
+  memViewByProject: {},
+  taskFilter: 'all',
+  taskLoadError: '',
   reportFocusRef: null,
-  memView: 'graph',
+  memView: 'tasks',
   memScope: 'project',
   graph: null,
   graphLoading: false,
@@ -331,7 +340,7 @@ function renderModal() {
   const top = modalStack[modalStack.length - 1];
   root.classList.remove('hidden');
   root.innerHTML = `
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-label="${esc(top.title)}">
       <div class="modal-head">
         ${modalStack.length > 1 ? '<button class="btn small" data-action="modal-back">返回</button>' : ''}
         <div class="modal-title">${esc(top.title)}</div>
@@ -383,7 +392,7 @@ function mdInline(text) {
 function codeBlockHtml(lang, raw) {
   return `<div class="code-block"><div class="code-head"><span class="code-lang">${esc(lang || '代码')}</span>` +
     `<button class="code-copy" data-action="copy-code" aria-label="复制代码">${icon('copy', 13)} 复制</button></div>` +
-    `<pre><code>${esc(raw)}</code></pre></div>`;
+    `<details open><summary>代码内容</summary><pre><code>${esc(raw)}</code></pre></details></div>`;
 }
 
 function mdToHtml(md) {
@@ -478,7 +487,27 @@ async function loadProjects() {
   state.expandedProjectId = state.expandedProjectId || state.projectId;
 }
 
+let projectSelection = 0;
+
 async function selectProject(pid, threadId) {
+  if (state.projectId !== pid) {
+    projectSelection++;
+    closeAllModals();
+    state.reviewItems = [];
+    state.reviewPending = 0;
+    state.reviewTarget = null;
+    state.reviewError = '';
+    state.reviewScope = 'project';
+    state.taskFilter = 'all';
+    state.taskLoadError = '';
+    state.reportPreview = null;
+    state.memScope = 'project';
+    state.memView = rememberedMemoryView(pid);
+    state.graphQuery = '';
+    state.graphKind = '';
+    state.graphStatus = 'active';
+    clearTimeout(graphSearchTimer);
+  }
   state.projectId = pid;
   state.expandedProjectId = pid;
   try { localStorage.setItem('annie.lastProject', String(pid)); } catch (_) { /* 忽略 */ }
@@ -488,9 +517,8 @@ async function selectProject(pid, threadId) {
   graphRequest++;
   state.graph = null; state.graphFocus = null; state.graphLoading = false;
   state.graphError = ''; state.graphView = { x: 0, y: 0, k: 1 };
-  state.runs = []; state.selectedRunId = null;
-  state.runDetail = null; state.runFile = null; state.generateRequestId = null;
-  closeRunStream();
+  state.runs = [];
+  clearRunSelection();
   activateThread(null);
   await loadThreads({ target: threadId });
   if (pid === state.projectId) switchView(state.view);
@@ -529,6 +557,7 @@ async function selectThread(tid) {
 
 function activateThread(tid) {
   closeThreadStream();
+  state.skipTurnMemory = false;
   state.chatTab = 'chat';
   const selection = { id: tid };
   threadSelection = selection;
@@ -537,8 +566,14 @@ function activateThread(tid) {
   state.events = [];
   state.turns = [];
   state.threadStats = null;
-  state.followBottom = true;
   state.chatScrollTop = null;
+  if (tid) {
+    try {
+      const saved = localStorage.getItem(`annie.readPosition.${tid}`);
+      if (saved !== null && Number.isFinite(Number(saved))) state.chatScrollTop = Number(saved);
+    } catch (_) { /* 存储不可用 */ }
+  }
+  state.followBottom = state.chatScrollTop === null;
   state.traceScrollTop = null;
   state.expandedEvents.clear();
   state.collapsedEvents.clear();
@@ -558,9 +593,9 @@ function activateThread(tid) {
 
 /* 聊天回执与优先事项摘要需要任务标题：惰性缓存当前项目记忆。 */
 let memoriesRequest = null;
-function invalidateMemories() {
+function invalidateMemories({ keepCurrent = false } = {}) {
   memoriesRequest = null;
-  state.memories = null;
+  if (!keepCurrent) state.memories = null;
 }
 
 function fetchMemories() {
@@ -572,9 +607,17 @@ function fetchMemories() {
     .then(data => {
       if (state.projectId !== pid || memoriesRequest !== request) return;
       state.memories = data;
+      state.taskLoadError = '';
+      updateProjectReminder();
       state.memoriesArchived = null;
       if (state.view === 'chat') renderChat();
       if (state.view === 'memory') renderMemory();
+    }).catch(err => {
+      if (state.projectId === pid && memoriesRequest === request) {
+        if (!state.memories) state.taskLoadError = errorText(err);
+        if (state.view === 'memory') renderMemory();
+      }
+      throw err;
     }).finally(() => { if (memoriesRequest === request) memoriesRequest = null; });
   return request.promise;
 }
@@ -674,12 +717,8 @@ function scheduleThreadPoll(selection) {
     if (selection !== threadSelection) return;
     try {
       await refreshThread(selection);
-      if (selection !== threadSelection || selection.stream.readyState === EventSource.OPEN) return;
-      const r = await api('/api/review?status=pending');
-      if (selection === threadSelection && selection.stream.readyState !== EventSource.OPEN) {
-        state.reviewPending = r.pending || 0;
-        renderSidebar();
-      }
+      if (selection !== threadSelection || selection.stream?.readyState === EventSource.OPEN) return;
+      if (selection === threadSelection) await loadReview();
     } catch (_) { /* 继续轮询 */ }
     scheduleThreadPoll(selection);
   }, 2000);
@@ -719,68 +758,210 @@ async function loadArchivedMemories() {
   if (state.view === 'memory') renderMemory();
 }
 
+const memoryDrafts = new Map();
+const savingMemoryDrafts = new Set();
+const uncertainMemoryDrafts = new Set();
+let memoryEditorTrigger;
+
+function memoryDraftKey() {
+  const { scope, kind, dimension } = state.memAdd;
+  return scope === 'personal' ? `personal:${dimension}` : `${state.projectId}:${kind}`;
+}
+
+function openMemoryEditor(trigger) {
+  state.memAdd.scope = !state.projectId || state.memView === 'profile' ||
+    (state.memView === 'graph' && state.memScope === 'personal') ? 'personal' : 'project';
+  if (trigger?.dataset.kind) state.memAdd = { ...state.memAdd, scope: 'project', kind: trigger.dataset.kind };
+  memoryEditorTrigger = trigger;
+  renderMemoryEditor();
+}
+
+function renderMemoryEditor() {
+  const key = memoryDraftKey();
+  const busy = savingMemoryDrafts.has(key);
+  const uncertain = uncertainMemoryDrafts.has(key);
+  const body = addMemorySectionHtml();
+  const foot = `<button class="btn" data-action="mem-add-cancel">关闭</button>
+    <button class="btn" data-action="mem-add-discard" ${busy ? 'disabled' : ''}>放弃草稿</button>
+    ${uncertain ? '<button class="btn primary" data-action="mem-add-check">刷新并核对</button>'
+      : `<button class="btn primary" data-action="mem-add-submit" ${busy ? 'disabled' : ''}>${busy ? '保存中…' : '保存记忆'}</button>`}`;
+  if (document.getElementById('mem-add')) replaceTopModal('添加记忆', body, foot);
+  else pushModal('添加记忆', body, foot);
+  document.querySelector('#mem-add input')?.focus();
+}
+
+function closeMemoryEditor(discard = false) {
+  if (discard) {
+    memoryDrafts.delete(memoryDraftKey());
+    uncertainMemoryDrafts.delete(memoryDraftKey());
+  }
+  closeAllModals();
+  (memoryEditorTrigger?.isConnected ? memoryEditorTrigger :
+    document.querySelector('#view-memory .page-head [data-action="mem-add-focus"]'))?.focus();
+  memoryEditorTrigger = null;
+}
+
 async function submitAddMemory() {
-  const a = state.memAdd || {};
-  if (!state.projectId) { toast('请先选择项目', 'error'); return; }
+  const a = { ...state.memAdd };
+  const pid = state.projectId;
+  if (!pid && a.scope === 'project') { toast('请先选择项目', 'error'); return; }
+  const draftKey = memoryDraftKey();
+  if (savingMemoryDrafts.has(draftKey) || uncertainMemoryDrafts.has(draftKey)) return;
+  const editor = document.getElementById('mem-add');
+  const button = document.querySelector('[data-action="mem-add-submit"]');
   const val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+  let result;
+  savingMemoryDrafts.add(draftKey);
+  button.disabled = true;
+  editor.querySelectorAll('input, select, button').forEach(control => { control.disabled = true; });
   try {
     if (a.scope === 'personal') {
       const text = val('mem-add-text');
       if (!text) { toast('请填写画像内容', 'error'); return; }
-      await api('/api/profile', { method: 'POST', body: {
+      result = await api('/api/profile', { method: 'POST', body: {
         dimension: a.dimension || 'preference', text, scope: 'personal' } });
-      await loadProfile();
-      toast('已添加个人画像', 'success');
     } else if (a.kind === 'task') {
       const title = val('mem-add-title');
       if (!title) { toast('请填写任务标题', 'error'); return; }
-      await api(`/api/projects/${state.projectId}/memories`, { method: 'POST', body: {
-        kind: 'task', value: { title, status: val('mem-add-status') || 'todo' } } });
-      toast('已添加任务记忆', 'success');
+      const status = val('mem-add-status') || 'todo';
+      result = await api(`/api/projects/${pid}/memories`, { method: 'POST', body: {
+        kind: 'task', value: { title, status, completed_on: status === 'done' ? fmtDateInput(new Date()) : null } } });
     } else if (a.kind === 'decision') {
       const text = val('mem-add-text');
       if (!text) { toast('请填写决定内容', 'error'); return; }
       const reason = val('mem-add-reason');
-      await api(`/api/projects/${state.projectId}/memories`, { method: 'POST', body: {
+      result = await api(`/api/projects/${pid}/memories`, { method: 'POST', body: {
         kind: 'decision', value: { text, ...(reason ? { reason } : {}) } } });
-      toast('已添加决定记忆', 'success');
     } else {
       const sections = val('mem-add-sections').split(/[,，]/).map((s) => s.trim()).filter(Boolean);
       if (!sections.length) { toast('请填写至少一个栏目', 'error'); return; }
-      await api(`/api/projects/${state.projectId}/memories`, { method: 'POST', body: {
+      result = await api(`/api/projects/${pid}/memories`, { method: 'POST', body: {
         kind: 'report_preference', value: { sections } } });
-      toast('已添加周报偏好', 'success');
     }
-    invalidateMemories();
-    await loadMemories();
+    memoryDrafts.delete(draftKey);
+    if (pid !== state.projectId) return;
+    invalidateMemories({ keepCurrent: true });
+    if (!editor.isConnected) {
+      if (a.scope === 'personal') await loadProfile();
+      else if (pid) await loadMemories();
+      return;
+    }
+    closeMemoryEditor();
+    toast('已保存记忆', 'success');
+    state.memQuery = '';
+    state.memFilter = 'project';
+    state.taskFilter = 'all';
+    state.memView = a.scope === 'personal' ? 'profile' :
+      a.kind === 'task' && state.memView === 'tasks' ? 'tasks' : 'list';
+    await (a.scope === 'personal' ? loadProfile() : loadMemories());
+    if (pid !== state.projectId || state.view !== 'memory') return;
+    renderMemory();
+    const id = Number(result.item?.item_id || result.claim_id);
+    const row = document.querySelector(`#view-memory [data-task-id="${id}"], #view-memory [data-memory-id="${id}"], #view-memory [data-profile-id="${id}"]`);
+    row?.scrollIntoView({ block: 'nearest' });
+    row?.querySelector('button')?.focus({ preventScroll: true });
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.status >= 500) uncertainMemoryDrafts.add(draftKey);
+    if (editor.isConnected) {
+      const feedback = editor.querySelector('.memory-editor-error');
+      feedback.textContent = errorText(err);
+    }
+  } finally {
+    savingMemoryDrafts.delete(draftKey);
+    if (editor.isConnected && uncertainMemoryDrafts.has(draftKey)) renderMemoryEditor();
+    else if (document.getElementById('mem-add') && memoryDraftKey() === draftKey &&
+             !editor.isConnected && document.querySelector('[data-action="mem-add-submit"]')?.disabled) renderMemoryEditor();
+    else if (editor.isConnected) editor.querySelectorAll('input, select, button').forEach(control => {
+      control.disabled = !state.projectId && control.dataset.scope === 'project';
+    });
+    button.disabled = false;
+  }
+}
+
+async function checkMemoryAdd() {
+  const pid = state.projectId;
+  const scope = state.memAdd.scope;
+  const key = memoryDraftKey();
+  const editor = document.getElementById('mem-add');
+  try {
+    const data = scope === 'personal' ? await api(pid ? `/api/profile?project_id=${pid}` : '/api/profile')
+      : await api(`/api/projects/${pid}/memories`);
+    if (!editor.isConnected || pid !== state.projectId) return;
+    uncertainMemoryDrafts.delete(key);
+    closeMemoryEditor();
+    state.memView = scope === 'personal' ? 'profile' : 'list';
+    if (scope === 'personal') state.profileClaims = data.claims || [];
+    else {
+      invalidateMemories();
+      state.memories = data;
+    }
+    if (pid === state.projectId && state.view === 'memory') renderMemory();
+    toast('已刷新记忆。请核对列表后再决定是否提交草稿。');
   } catch (err) { handleApiError(err); }
 }
 
-async function loadRuns() {
-  if (!state.projectId) { state.runs = []; renderReport(); return; }
-  const pid = state.projectId;
+let runsRequest = 0;
+async function loadRuns(pid = state.projectId) {
+  if (!pid || state.projectId !== pid) return;
+  const request = ++runsRequest;
   const data = await api(`/api/projects/${pid}/reports`);
-  if (state.projectId !== pid) return;
+  if (state.projectId !== pid || request !== runsRequest) return;
   state.runs = data.runs || [];
   renderReport();
 }
 
-async function selectRun(runId) {
-  state.selectedRunId = runId;
-  state.runFile = null;
-  const detail = await api(`/api/runs/${runId}`);
-  if (state.selectedRunId !== runId) return;
-  state.runDetail = detail;
-  renderReport();
-  if (['queued', 'running'].includes(state.runDetail.status)) openRunStream(runId);
-  else if (state.runDetail.status === 'succeeded') await loadRunFile(runId);
+let runSelection = null;
+
+function isCurrentRun(selection) {
+  return selection === runSelection && selection.projectId === state.projectId;
 }
 
-async function loadRunFile(runId) {
+function clearRunSelection() {
+  closeRunStream();
+  runSelection = null;
+  state.selectedRunId = null;
+  state.runDetail = null;
+  state.runFile = null;
+  state.runError = '';
+  state.runFileError = '';
+  state.reportFocusRef = null;
+  state.reportReturn = null;
+}
+
+async function selectRun(runId) {
+  if (!state.projectId) return;
+  clearRunSelection();
+  const selection = { id: runId, projectId: state.projectId };
+  runSelection = selection;
+  state.selectedRunId = runId;
+  renderReport();
+  let detail;
   try {
-    const file = await api(`/api/runs/${runId}/file`);
-    if (state.selectedRunId === runId) { state.runFile = file; renderReport(); }
-  } catch (err) { handleApiError(err); }
+    detail = await api(`/api/runs/${runId}`);
+    if (detail.id !== runId || detail.project_id !== selection.projectId) throw new Error('这份周报不属于当前项目。');
+  } catch (err) {
+    if (isCurrentRun(selection)) { state.runError = errorText(err); renderReport(); }
+    return;
+  }
+  if (!isCurrentRun(selection)) return;
+  state.runDetail = detail;
+  renderReport();
+  if (['queued', 'running'].includes(detail.status)) openRunStream(selection);
+  else if (detail.status === 'succeeded') await loadRunFile(selection);
+}
+
+async function loadRunFile(selection) {
+  state.runFileError = '';
+  renderReport();
+  try {
+    const file = await api(`/api/runs/${selection.id}/file`);
+    if (!isCurrentRun(selection)) return;
+    state.runFile = file;
+  } catch (err) {
+    if (!isCurrentRun(selection)) return;
+    state.runFileError = errorText(err);
+  }
+  renderReport();
 }
 
 async function loadModelStatus() {
@@ -809,18 +990,22 @@ function closeRunStream() {
   if (runPollTimer) { clearTimeout(runPollTimer); runPollTimer = null; }
 }
 
-function openRunStream(runId) {
+function openRunStream(selection) {
   closeRunStream();
-  runStream = new EventSource(`${BASE}/api/runs/${runId}/events`);
-  runStream.addEventListener('snapshot', (e) => {
+  const stream = new EventSource(`${BASE}/api/runs/${selection.id}/events`);
+  runStream = stream;
+  const live = () => runStream === stream && isCurrentRun(selection);
+  stream.addEventListener('snapshot', (e) => {
+    if (!live()) return;
     try {
       const run = JSON.parse(e.data);
-      if (run.id !== state.selectedRunId) return;
-      if (['succeeded', 'failed'].includes(run.status)) { finishRun(run); return; }
+      if (run.id !== selection.id || run.project_id !== selection.projectId) return;
+      if (['succeeded', 'failed'].includes(run.status)) { finishRun(selection, run); return; }
       state.runDetail = run; renderReport();
     } catch (_) { /* 忽略坏数据 */ }
   });
-  runStream.addEventListener('step', (e) => {
+  stream.addEventListener('step', (e) => {
+    if (!live()) return;
     try {
       const d = JSON.parse(e.data);
       if (state.runDetail && d.run_id === state.runDetail.id) {
@@ -830,47 +1015,51 @@ function openRunStream(runId) {
       }
     } catch (_) { /* 忽略 */ }
   });
-  runStream.addEventListener('status', (e) => {
+  stream.addEventListener('status', (e) => {
+    if (!live()) return;
     try {
       const d = JSON.parse(e.data);
       if (state.runDetail && d.run_id === state.runDetail.id) { state.runDetail.status = d.status; renderReport(); }
     } catch (_) { /* 忽略 */ }
   });
-  runStream.addEventListener('done', (e) => {
-    try { finishRun(JSON.parse(e.data).run); } catch (_) { /* 忽略 */ }
+  stream.addEventListener('done', (e) => {
+    if (!live()) return;
+    try { finishRun(selection, JSON.parse(e.data).run); } catch (_) { /* 忽略 */ }
   });
-  runStream.onerror = () => {
+  stream.onerror = () => {
+    if (!live()) return;
     closeRunStream();
     if (state.runDetail && ['queued', 'running'].includes(state.runDetail.status)) {
-      scheduleRunPoll(runId); // SSE 断开时退化为轮询
+      scheduleRunPoll(selection);
     }
   };
 }
 
-function scheduleRunPoll(runId) {
+function scheduleRunPoll(selection) {
+  if (!isCurrentRun(selection)) return;
   runPollTimer = setTimeout(async () => {
     runPollTimer = null;
-    if (state.selectedRunId !== runId) return;
+    if (!isCurrentRun(selection)) return;
     try {
-      const run = await api(`/api/runs/${runId}`);
-      if (state.selectedRunId !== runId) return;
+      const run = await api(`/api/runs/${selection.id}`);
+      if (!isCurrentRun(selection) || run.id !== selection.id || run.project_id !== selection.projectId) return;
       state.runDetail = run;
-      if (['queued', 'running'].includes(run.status)) { renderReport(); scheduleRunPoll(runId); }
-      else finishRun(run);
-    } catch (_) { scheduleRunPoll(runId); }
+      if (['queued', 'running'].includes(run.status)) { renderReport(); scheduleRunPoll(selection); }
+      else finishRun(selection, run);
+    } catch (_) { scheduleRunPoll(selection); }
   }, 2000);
 }
 
-function finishRun(run) {
+function finishRun(selection, run) {
+  if (!isCurrentRun(selection) || run?.id !== selection.id || run.project_id !== selection.projectId) return;
   closeRunStream();
-  if (!run) return;
   state.runDetail = run;
   const idx = state.runs.findIndex((r) => r.id === run.id);
   if (idx >= 0) state.runs[idx] = run; else state.runs.unshift(run);
   renderReport();
   if (run.status === 'succeeded') {
     toast('周报生成成功', 'success');
-    loadRunFile(run.id);
+    loadRunFile(selection);
   } else if (run.status === 'failed') {
     toast(`周报运行失败：${ERROR_ZH[run.error_code] || run.error_code || '未知原因'}`, 'error');
   }
@@ -890,26 +1079,36 @@ async function submitRunRename() {
   const input = document.getElementById('run-title');
   const btn = document.querySelector('[data-action="run-rename-submit"]');
   if (!input || !btn) return;
+  const owner = projectSelection;
+  btn.disabled = true;
   try {
     const updated = await api(`/api/runs/${btn.dataset.id}`, {
       method: 'PATCH', body: { title: input.value } });
+    if (owner !== projectSelection || updated.project_id !== state.projectId) return;
     state.runs = state.runs.map((r) => r.id === updated.id ? { ...r, ...updated } : r);
     if (state.runDetail && state.runDetail.id === updated.id) state.runDetail = { ...state.runDetail, ...updated };
-    closeAllModals();
+    if (input.isConnected) closeAllModals();
     renderReport();
     toast('运行已重命名', 'success');
-  } catch (err) { handleApiError(err); }
+  } catch (err) {
+    if (owner === projectSelection) handleApiError(err);
+  } finally { btn.disabled = false; }
 }
 
 async function openRunEdit(runId) {
+  const owner = projectSelection;
   let markdown = state.runDetail && state.runDetail.id === runId && state.runFile
     ? state.runFile.markdown : '';
   if (!markdown) {
     try {
       const f = await api(`/api/runs/${runId}/file`);
       markdown = f.markdown || '';
-    } catch (err) { handleApiError(err); return; }
+    } catch (err) {
+      if (owner === projectSelection) handleApiError(err);
+      return;
+    }
   }
+  if (owner !== projectSelection || state.view !== 'report') return;
   state.runEditing = runId;
   pushModal(`编辑报告正文 · 运行 #${runId}`, `
     <label class="field"><span>Markdown 正文（保存后同步导出文件）</span>
@@ -921,14 +1120,21 @@ async function openRunEdit(runId) {
 async function submitRunEdit() {
   const ta = document.getElementById('run-markdown');
   if (!ta || !state.runEditing) return;
+  const id = state.runEditing;
+  const owner = projectSelection;
+  const button = document.querySelector('[data-action="run-edit-submit"]');
+  if (button) button.disabled = true;
   try {
-    const res = await api(`/api/runs/${state.runEditing}/file`, {
+    const res = await api(`/api/runs/${id}/file`, {
       method: 'PATCH', body: { markdown: ta.value } });
-    state.runFile = { path: res.path, markdown: res.markdown };
-    closeAllModals();
+    if (owner !== projectSelection) return;
+    if (state.selectedRunId === id) state.runFile = { path: res.path, markdown: res.markdown };
+    if (ta.isConnected) closeAllModals();
     renderReport();
     toast('报告正文已保存', 'success');
-  } catch (err) { handleApiError(err); }
+  } catch (err) {
+    if (owner === projectSelection) handleApiError(err);
+  } finally { if (button) button.disabled = false; }
 }
 
 function confirmDeleteRun(runId) {
@@ -943,29 +1149,87 @@ function confirmDeleteRun(runId) {
 async function doDeleteRun() {
   const id = state.deleteRunId;
   if (!id) return;
+  const owner = projectSelection;
+  const button = document.querySelector('[data-action="run-delete-confirm"]');
+  if (button) button.disabled = true;
   try {
     await api(`/api/runs/${id}`, { method: 'DELETE' });
-    closeAllModals();
+    if (owner !== projectSelection) return;
+    if (button?.isConnected) closeAllModals();
     state.deleteRunId = null;
     state.runs = state.runs.filter((r) => r.id !== id);
-    if (state.selectedRunId === id) {
-      state.selectedRunId = null; state.runDetail = null; state.runFile = null;
-      closeRunStream();
-    }
+    if (state.selectedRunId === id) clearRunSelection();
     renderReport();
     toast('运行已删除', 'success');
-  } catch (err) { handleApiError(err); }
+  } catch (err) {
+    if (owner === projectSelection) handleApiError(err);
+  } finally { if (button) button.disabled = false; }
 }
 
 // ---------- 聊天动作 ----------
 
-async function sendChat(content, { replyToEventId = null, requestId = null } = {}) {
+const composerFiles = new Map();
+const supportedAttachments = /\.(?:txt|md|markdown|csv|json)$/i;
+const attachmentLimit = 32 * 1024;
+
+async function addComposerFiles(files) {
+  const key = draftKey();
+  if (!state.projectId || state.sending) return;
+  const selected = Array.from(files || []);
+  if (!selected.length) return;
+  const existing = composerFiles.get(key) || [];
+  if (existing.length + selected.length > 3 ||
+      [...existing, ...selected].reduce((bytes, file) => bytes + file.size, 0) > attachmentLimit) {
+    toast('每条消息最多添加 3 份文本附件，合计不超过 32 KB', 'error');
+    return;
+  }
+  try {
+    const additions = await Promise.all(selected.map(async file => {
+      if (!supportedAttachments.test(file.name)) throw new Error('请选择 TXT、Markdown、CSV 或 JSON 文本文件');
+      const decoder = new TextDecoder('utf-8', {fatal:true});
+      const content = decoder.decode(await file.arrayBuffer());
+      if (content.includes(String.fromCharCode(0))) throw new Error('附件必须是 UTF-8 文本');
+      return { name: file.name, size: file.size, content };
+    }));
+    if (draftKey() !== key || state.sending) return;
+    const latest = composerFiles.get(key) || [];
+    const combined = [...latest, ...additions];
+    if (combined.length > 3 || combined.reduce((bytes, file) => bytes + file.size, 0) > attachmentLimit) {
+      toast('每条消息最多添加 3 份文本附件，合计不超过 32 KB', 'error');
+      return;
+    }
+    composerFiles.set(key, combined);
+    renderChat();
+  } catch (err) {
+    if (draftKey() === key) toast(err instanceof TypeError ? '附件必须是 UTF-8 文本' : errorText(err), 'error');
+  }
+}
+
+function composerFilesHtml() {
+  const files = composerFiles.get(draftKey()) || [];
+  return files.length ? `<div class="composer-files">
+    <div class="small-text muted">文本随消息发送给当前模型，并保存在聊天记录中。本轮暂停记忆写入。</div>
+    <ul>${files.map((file,index) => `<li>${esc(file.name)} <span class="muted">${Math.ceil(file.size / 1024)} KB</span>
+      <button class="link-btn" data-action="remove-composer-file" data-index="${index}"
+        aria-label="移除 ${esc(file.name)}">移除</button></li>`).join('')}</ul>
+  </div>` : '';
+}
+
+async function sendChat(content, { replyToEventId = null, requestId = null,
+  skipMemory = !replyToEventId && !requestId && state.skipTurnMemory, useAttachments = false } = {}) {
   content = String(content || '');
   if (!requestId) content = content.trim();
   if (!content) { toast('请输入内容', 'error'); return; }
   if (!state.projectId) { toast('请先添加项目', 'error'); return; }
   if (state.sending || state.activeTurn) return;
   const sourceKey = draftKey();
+  const attachments = useAttachments ? composerFiles.get(sourceKey) : null;
+  const originalText = content;
+  if (attachments?.length) {
+    const text = attachments.map(file => `附件 ${file.name.replace(/[\u0000-\u001f]/g, ' ')}\n${file.content}`).join('\n\n');
+    content += '\n\n' + text;
+    skipMemory = true;
+  }
   const sentDraft = state.drafts[sourceKey];
   state.sending = true;
   try {
@@ -975,10 +1239,14 @@ async function sendChat(content, { replyToEventId = null, requestId = null } = {
     }
     const selection = threadSelection;
     const rid = requestId || crypto.randomUUID();
-    const pending = { kind: 'chat', threadId: selection.id, content, replyToEventId, phase: 'sending' };
+    const pending = { kind: 'chat', threadId: selection.id, content, replyToEventId, skipMemory, phase: 'sending' };
     pendingRequests.set(rid, pending);
-    const sendingDraft = !requestId && !replyToEventId;
-    if (sendingDraft) state.composerDraft = '';
+    const sendingDraft = useAttachments || (!requestId && !replyToEventId && sentDraft?.text === originalText);
+    if (attachments && composerFiles.get(sourceKey) === attachments) composerFiles.delete(sourceKey);
+    if (sendingDraft) {
+      state.composerDraft = '';
+      state.skipTurnMemory = false;
+    }
     state.followBottom = true;
     renderChat();
 
@@ -987,7 +1255,7 @@ async function sendChat(content, { replyToEventId = null, requestId = null } = {
       result = await api(`/api/threads/${selection.id}/messages`, {
         method: 'POST',
         body: { request_id: rid, content, reply_to_event_id: replyToEventId,
-                thinking_level: currentThinking() },
+                thinking_level: currentThinking(), skip_memory: skipMemory },
       });
       if (result?.event?.request_id !== rid) throw new Error('未收到完整的发送回执');
       // 只清理发送时那份草稿。请求等待期间可能已切到其他会话或输入下一条。
@@ -1017,8 +1285,10 @@ async function sendChat(content, { replyToEventId = null, requestId = null } = {
         pendingRequests.delete(rid);
         if (selection === threadSelection) {
           if (sendingDraft && !state.composerDraft) {
-            state.composerDraft = content;
-            saveDraft(content);
+            state.composerDraft = originalText;
+            state.skipTurnMemory = skipMemory;
+            if (attachments && !composerFiles.has(draftKey())) composerFiles.set(draftKey(), attachments);
+            saveDraft(originalText);
           }
           handleApiError(err);
           refreshChatStatus(selection);
@@ -1108,13 +1378,14 @@ function retryChatEvent(eventId) {
   const pending = pendingRequests.get(ev.request_id);
   const content = (userMsg && userMsg.content) || (pending && pending.content);
   if (!content) { toast('找不到原请求内容，无法重试', 'error'); return; }
-  sendChat(content, { replyToEventId: ev.reply_to_event_id, requestId: ev.request_id });
+  sendChat(content, { replyToEventId: ev.reply_to_event_id, requestId: ev.request_id,
+    skipMemory: Boolean(ev.skip_memory ?? pending?.skipMemory) });
 }
 
 function retryPendingSend(rid) {
   const p = pendingRequests.get(rid);
   if (p?.kind !== 'chat' || p.threadId !== state.threadId || p.phase !== 'unconfirmed') return;
-  sendChat(p.content, { replyToEventId: p.replyToEventId, requestId: rid });
+  sendChat(p.content, { replyToEventId: p.replyToEventId, requestId: rid, skipMemory: p.skipMemory });
 }
 
 function submitClarification(eventId, text) {
@@ -1384,54 +1655,81 @@ async function archiveMemory(itemId) {
 
 // ---------- 周报动作 ----------
 
-async function generateReport() {
-  if (!state.projectId) { toast('请先添加项目', 'error'); return; }
+const reportSubmissions = new Map();
+
+async function previewReportSources() {
+  const pid = state.projectId;
+  const { reportStart: start, reportEnd: end } = state;
+  if (!pid || !start || !end || start > end) {
+    toast('请选择有效的周报日期范围', 'error');
+    return;
+  }
+  const preview = { pid, start, end, busy: true };
+  state.reportPreview = preview;
+  renderReport();
+  const params = new URLSearchParams({ start_date: start, end_date: addDays(end, 1) });
+  try {
+    preview.data = await api(`/api/projects/${pid}/reports/preview?${params}`);
+  } catch (_) {
+    preview.error = true;
+  } finally {
+    preview.busy = false;
+    if (state.reportPreview === preview) {
+      renderReport();
+      if (state.view === 'report' && document.activeElement === document.body) {
+        document.querySelector('[data-action="report-preview"]')?.focus();
+      }
+    }
+  }
+}
+
+function generateReport() {
+  const pid = state.projectId;
+  if (!pid) { toast('请先添加项目', 'error'); return; }
   const start = state.reportStart;
   const endIncl = state.reportEnd;
   if (!start || !endIncl || start > endIncl) { toast('日期范围不合法：开始日期不能晚于结束日期', 'error'); return; }
   const endExcl = addDays(endIncl, 1); // 界面含结束日，提交时结束日 +1 天（排他上界）
-  if (!state.generateRequestId) state.generateRequestId = crypto.randomUUID();
-  const rid = state.generateRequestId;
-  const payload = { request_id: rid, start_date: start, end_date: endExcl };
-  pendingRequests.set(rid, { kind: 'report', projectId: state.projectId, payload });
-  state.reportBusy = true;
-  renderReport();
-  try {
-    const run = await api(`/api/projects/${state.projectId}/reports`, { method: 'POST', body: payload });
-    pendingRequests.delete(rid);
-    state.generateRequestId = null;
-    await loadRuns();
-    await selectRun(run.id);
-    toast('周报任务已提交', 'success');
-  } catch (err) {
-    if (err instanceof ApiError) {
-      pendingRequests.delete(rid);
-      state.generateRequestId = null;
-      handleApiError(err);
-    } else {
-      toast('提交失败：无法连接本地后端。再次点击将沿用原请求重试。', 'error');
-    }
-  } finally {
-    state.reportBusy = false;
-    renderReport();
-  }
+  const previous = reportSubmissions.get(pid)?.payload;
+  const rid = previous?.start_date === start && previous.end_date === endExcl
+    ? previous.request_id : crypto.randomUUID();
+  return submitReport(pid, { request_id: rid, start_date: start, end_date: endExcl });
 }
 
-async function retryRun(runId) {
+function retryRun(runId) {
   const run = state.runs.find((r) => r.id === runId)
-    || (state.runDetail && state.runDetail.id === runId ? state.runDetail : null);
-  if (!run) { toast('找不到运行记录', 'error'); return; }
-  const payload = { request_id: run.request_id, start_date: run.start_date, end_date: run.end_date };
-  pendingRequests.set(run.request_id, { kind: 'report', projectId: run.project_id, payload });
+    || (state.runDetail?.id === runId ? state.runDetail : null);
+  if (!run || run.project_id !== state.projectId) { toast('找不到运行记录', 'error'); return; }
+  return submitReport(run.project_id, {
+    request_id: run.request_id, start_date: run.start_date, end_date: run.end_date,
+  }, true);
+}
+
+async function submitReport(pid, payload, retry = false) {
+  if (reportSubmissions.get(pid)?.busy) return;
+  const submission = { payload, busy: true };
+  reportSubmissions.set(pid, submission);
+  const previousSelection = runSelection;
+  const previousProjectSelection = projectSelection;
+  renderReport();
   try {
-    const r = await api(`/api/projects/${run.project_id}/reports`, { method: 'POST', body: payload });
-    pendingRequests.delete(run.request_id);
-    await loadRuns();
-    await selectRun(r.id);
-    toast('已沿用原请求重新提交', 'success');
+    const run = await api(`/api/projects/${pid}/reports`, { method: 'POST', body: payload });
+    reportSubmissions.delete(pid);
+    if (pid !== state.projectId || run.project_id !== pid) return;
+    state.runs = [run, ...state.runs.filter(r => r.id !== run.id)];
+    if (state.view === 'report' && previousProjectSelection === projectSelection) {
+      if (runSelection === previousSelection) selectRun(run.id);
+      toast(retry ? '已重新提交周报' : '周报任务已提交', 'success');
+    }
+    await loadRuns(pid).catch(err => { if (pid === state.projectId && state.view === 'report') handleApiError(err); });
   } catch (err) {
-    if (err instanceof ApiError) { pendingRequests.delete(run.request_id); handleApiError(err); }
-    else toast('重试失败：无法连接本地后端。', 'error');
+    if (err instanceof ApiError) reportSubmissions.delete(pid);
+    if (pid !== state.projectId || state.view !== 'report' || previousProjectSelection !== projectSelection) return;
+    if (err instanceof ApiError) handleApiError(err);
+    else toast('提交结果待确认，再次提交相同日期的周报时会沿用原请求。', 'error');
+  } finally {
+    submission.busy = false;
+    if (pid === state.projectId) renderReport();
   }
 }
 
@@ -1449,18 +1747,23 @@ function showReportInFolder() {
 // ---------- 模型状态 / 配置页动作 ----------
 
 async function runModelCheck() {
+  if (state.modelChecking) return;
   state.modelChecking = true;
   state.modelCheck = null;
+  const target = currentModelKey();
   renderModel();
   renderConfig();
   try {
-    state.modelCheck = await api('/api/model/check', { method: 'POST' });
+    const result = await api('/api/model/check', { method: 'POST' });
+    if (target === currentModelKey()) state.modelCheck = result;
   } catch (err) {
-    state.modelCheck = { ok: false, error: { code: 'network', message: err.message } };
+    if (target === currentModelKey()) state.modelCheck = { ok: false, error: { code: 'network', message: err.message } };
   } finally {
+    if (target === currentModelKey()) state.modelCheckTarget = target;
     state.modelChecking = false;
     renderModel();
     renderConfig();
+    renderSidebar();
   }
 }
 
@@ -1480,6 +1783,7 @@ async function saveConfig() {
   try {
     const res = await BRIDGE.saveModelConfig({ base_url: base, model, api_key: key });
     if (res && res.ok) {
+      state.modelConfigRevision++;
       state.configSaveError = '';
       state.configDraft = null;
       toast('已保存，后端已重启', 'success');
@@ -1517,8 +1821,13 @@ function openAddProject() {
 
 async function chooseDirectory() {
   if (!BRIDGE) { toast('目录选择仅在桌面应用内可用', 'error'); return; }
+  const path = document.getElementById('proj-path');
   const dir = await BRIDGE.chooseDirectory();
-  if (dir) { const el = document.getElementById('proj-path'); if (el) el.value = dir; }
+  if (dir && path?.isConnected) {
+    path.value = dir;
+    const name = document.getElementById('proj-name');
+    if (name && !name.value.trim()) name.value = dir.split(/[\\/]+/).filter(Boolean).at(-1) || '';
+  }
 }
 
 async function submitProject() {
@@ -1532,7 +1841,6 @@ async function submitProject() {
     await loadProjects();
     await selectProject(project.id);
     if (state.projectId !== project.id) return;
-    if (!state.threadId) await createThread(); // 创建后切入该项目会话（无会话则新建）
     switchView('chat');
     toast(`已添加项目「${project.name}」`, 'success');
   } catch (err) {
@@ -1563,11 +1871,18 @@ function switchView(view) {
   if (view === 'memory' && state.memView === 'graph') loadMemoryGraph();
   if (view === 'memory' && state.projectId) {
     loadMemories().catch(handleApiError);
-    loadReview();
     loadProfile();
     loadLearning().catch(() => {});
   }
-  if (view === 'report' && state.projectId) loadRuns().catch(handleApiError);
+  if (view === 'memory' && !state.projectId && ['profile', 'list'].includes(state.memView)) loadProfile();
+  if (view === 'memory' || view === 'chat') loadReview();
+  if (view === 'report' && state.projectId) {
+    loadRuns().catch(handleApiError);
+    const pid = state.projectId;
+    loadMemories().then(() => {
+      if (pid === state.projectId && state.view === 'report') renderReport();
+    }).catch(() => {});
+  }
   if (view === 'model') { loadModelStatus().catch(handleApiError); loadProviders(); }
   if (view === 'config') loadProviders();
   if (view === 'usage') loadUsage();
@@ -1592,6 +1907,7 @@ function renderCurrentView() {
 
 function applyResponsive() {
   const w = document.body.clientWidth || window.innerWidth;
+  const wasNarrow = document.body.classList.contains('narrow');
   document.body.classList.toggle('narrow', w < 860);
   if (w < 860) {
     document.body.classList.remove('sidebar-collapsed');
@@ -1601,6 +1917,7 @@ function applyResponsive() {
     document.body.classList.toggle('sidebar-collapsed', !state.sidebarOpen);
   }
   applyCompact();
+  if (wasNarrow !== (w < 860) && state.view === 'memory' && state.memView === 'graph') renderMemory();
 }
 
 function applyCompact() {
@@ -1748,6 +2065,7 @@ async function chooseGlobalModel(providerId, modelId) {
     const res = await api('/api/models/active', {
       method: 'PUT', body: { provider_id: providerId, model_id: modelId } });
     state.activeModel = res.active || { provider_id: providerId, model_id: modelId };
+    state.modelConfigRevision++;
     toast(`当前模型：${providerId} / ${modelId}`, 'success');
     loadModelStatus().catch(() => {});
     loadCatalog();
@@ -1762,7 +2080,17 @@ function receiptsHtmlFor(messageId) {
   const turn = state.turns.find((t) => t.reply_message_id === messageId);
   const receipts = turn && Array.isArray(turn.receipts) ? turn.receipts : [];
   if (!receipts.length) return '';
-  return `<div class="receipts">${receipts.map((r, i) => {
+  if (receipts.every(r => r.type === 'noop')) {
+    return `<p class="small-text muted">${esc(receipts[0].text || '本轮无新增记忆')}</p>`;
+  }
+  const tasks = receipts.filter(r => r.type === 'memory' && r.kind === 'task').length;
+  const pending = receipts.filter(r => r.type === 'review').length;
+  const saved = receipts.filter(r => r.type === 'memory' || r.type === 'profile').length;
+  const summary = [tasks ? `已更新 ${tasks} 项任务` : '',
+    saved > tasks ? `已保存 ${saved - tasks} 条记忆` : '',
+    pending ? `${pending} 项待审核` : ''].filter(Boolean).join(' · ');
+  return `<details class="turn-receipts"><summary>${esc(summary || '查看本轮记忆')}</summary>
+    <div class="receipts">${receipts.map((r, i) => {
     const scope = r.scope === 'personal' ? '个人跨会话' : '本项目跨会话';
     const label = r.type === 'review' ? '待审核'
       : r.type === 'noop' ? (r.text || '本轮无新增记忆')
@@ -1774,7 +2102,7 @@ function receiptsHtmlFor(messageId) {
         <span class="receipt-dot"></span>${esc(label)}
         <span class="receipt-scope">${esc(scope)}</span>
         <span class="badge gray">${esc(badge)}</span></button>`;
-  }).join('')}</div>`;
+  }).join('')}</div></details>`;
 }
 function turnForMessage(messageId) {
   return state.turns.find((t) => t.reply_message_id === messageId) || null;
@@ -1783,10 +2111,12 @@ async function openReceipt(turnId, index) {
   const turn = state.turns.find((t) => t.id === turnId);
   const r = turn && turn.receipts ? turn.receipts[index] : null;
   if (!r) return;
+  const selection = threadSelection;
+  const singleUpdate = turn.receipts.filter(receipt => receipt.type !== 'noop').length === 1 &&
+    r.type === 'memory' && r.action === 'updated' && ['task', 'decision'].includes(r.kind) && r.version > 1;
   if (r.type === 'review') {
     closeAllModals();
-    state.memTab = 'review';
-    switchView('memory');
+    openReviewQueue(r.scope === 'personal' ? 'personal' : 'project', r.review_id);
     return;
   }
   let quote = '';
@@ -1799,6 +2129,7 @@ async function openReceipt(turnId, index) {
         : `来源会话：${esc(src.thread?.title || src.thread?.preview || '#' + src.message.thread_id)}`;
     } catch (_) { /* 原文可能不可读 */ }
   }
+  if (selection !== threadSelection) return;
   pushModal('记忆回执', `
     <div class="receipt-detail">
       <div class="kv"><span class="k">内容</span><span class="v">${esc(r.text || '')}</span></div>
@@ -1809,8 +2140,49 @@ async function openReceipt(turnId, index) {
       ${sourceLine ? `<div class="small-text muted">${sourceLine}</div>` : ''}
     </div>`, `
       ${r.type === 'profile' && r.claim_id ? `<button class="btn" data-action="graph-locate" data-type="profile" data-id="${esc(r.claim_id)}" data-scope="${esc(r.scope || 'personal')}">在关系图中查看</button>` : ''}
+      ${r.evidence_message_id && quote ? `<button class="btn" data-action="goto-source-message" data-message-id="${esc(r.evidence_message_id)}">定位原话</button>` : ''}
+      ${singleUpdate ? `<button class="btn" data-action="undo-memory-receipt" data-item-id="${esc(r.item_id)}" data-version="${esc(r.version)}">撤销本次更新</button>` : ''}
       ${r.type === 'memory' && r.item_id ? `<button class="btn" data-action="graph-locate" data-type="memory" data-id="${esc(r.item_id)}" data-scope="${esc(r.scope || 'project')}">在关系图中查看</button>` : ''}
       <button class="btn" data-action="modal-close">关闭</button>`);
+}
+
+const undoRequests = new Map();
+
+async function undoMemoryReceipt(button) {
+  const itemId = Number(button.dataset.itemId);
+  const version = Number(button.dataset.version);
+  const pid = state.projectId;
+  const context = threadSelection;
+  button.disabled = true;
+  const key = `${itemId}:${version}`;
+  try {
+    const { item, versions } = await api(`/api/memories/${itemId}/versions`);
+    if (context !== threadSelection || !button.isConnected) return;
+    const [current, previous] = versions;
+    if (item.project_id !== pid || current?.version !== version || current.is_archived ||
+        !previous || previous.is_archived) {
+      undoRequests.delete(key);
+      toast('当前版本已变化，请打开历史记录核对。', 'error');
+      return;
+    }
+    if (!confirm(`将「${valueSummary(item.kind, current.value)}」恢复为上一版本？`)) return;
+    const request = undoRequests.get(key) || crypto.randomUUID();
+    undoRequests.set(key, request);
+    const {result} = await api(`/api/memories/${itemId}`, {
+      method: 'PATCH', body: { request_id: request, expected_version: version, value: previous.value },
+    });
+    undoRequests.delete(key);
+    if (context !== threadSelection) return;
+    if (button.isConnected) popModal();
+    if (result.status === 'conflict') toast('当前版本已变化，请打开历史记录核对。', 'error');
+    else toast('已恢复上一版内容，历史保留。', 'success');
+    invalidateMemories({keepCurrent:true});
+    await loadMemories();
+  } catch (err) {
+    if (context === threadSelection) handleApiError(err);
+  } finally {
+    if (button.isConnected) button.disabled = false;
+  }
 }
 
 const openWorkspaceSearch = createWorkspaceSearch({
@@ -1858,15 +2230,21 @@ function focusSummaryHtml() {
   const focus = mem && mem.items.find((i) => i.kind === 'focus');
   const value = focus && focus.value.task_id != null ? findTaskTitle(focus.value.task_id) : '暂无优先事项';
   const pending = focusPendingClarification();
-  if (focus?.value.task_id == null && !pending) return '';
-  return `<div class="focus-summary">
+  const tasks = projectTasks(mem);
+  if (!tasks.length && !pending) return '';
+  const done = tasks.filter(task => task.value.status === 'done').length;
+  const blocked = tasks.filter(task => task.value.status === 'blocked').length;
+  return `<details class="chat-progress" ${threadSelection.progressOpen === false ? '' : 'open'}>
+    <summary>项目进度 · 已完成 ${done} / ${tasks.length} 项</summary>
+    <div class="focus-summary">
     <span class="focus-star">${icon('star', 18)}</span>
     <div class="focus-main">
       <div class="focus-label">当前优先事项</div>
       <div class="focus-value">${esc(value)}${pending ? '<span class="badge amber">待确认</span>' : ''}</div>
     </div>
-    <button class="link-btn focus-link" data-action="nav" data-view="memory">查看项目记忆›</button>
-  </div>`;
+    ${blocked ? `<button class="link-btn" data-action="open-project-tasks" data-filter="blocked">${blocked} 项阻塞</button>` : ''}
+    <button class="link-btn focus-link" data-action="open-project-tasks" data-filter="all">查看任务</button>
+  </div></details>`;
 }
 
 let lastOnboardForm = '';
@@ -1877,20 +2255,26 @@ function renderChat() {
   const caret = previousInput && previousInput === document.activeElement && previousInput.value === state.composerDraft
     ? [previousInput.selectionStart, previousInput.selectionEnd] : null;
   const box = document.getElementById('messages');
-  const prevScroll = box ? box.scrollTop : state.chatScrollTop;
+  const prevScroll = box?.dataset.thread === String(state.threadId) && threadSelection.loaded
+    ? box.scrollTop : state.chatScrollTop;
   const follow = state.followBottom && (!threadSelection.loaded || state.prefs.followNew !== false);
   const title = sessionTitle();
   const sendEnabled = !!p && !state.sending && !state.activeTurn && !!state.composerDraft.trim();
-  if (needsOnboarding() || state.providersError) {
+  if (!state.projects.length) {
+    root.innerHTML = welcomeHtml();
+    return;
+  }
+  if (needsOnboarding() || (state.providersError && !state.onboardingDismissed)) {
     const form = onboardingHtml();
     if (root.querySelector('.onboard-overlay')
         && form === lastOnboardForm) return;
-    lastOnboardForm = state.onboarding?.api_key ? '' : form;
+    const key = root.querySelector('#ob-key')?.value || '';
+    const focus = root.contains(document.activeElement) ? document.activeElement.id : '';
+    lastOnboardForm = form;
     root.innerHTML = `<div class="onboard-overlay">${form}</div>`;
-    return;
-  }
-  if (!state.projects.length) {
-    root.innerHTML = welcomeHtml();
+    const keyInput = root.querySelector('#ob-key');
+    if (keyInput && !state.onboarding?.busy) keyInput.value = key;
+    if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
     return;
   }
   ensureMemoriesCache();
@@ -1907,12 +2291,12 @@ function renderChat() {
         </div>
         <div class="chat-tabs-row" role="tablist">
           <button class="tab ${state.chatTab === 'chat' ? 'active' : ''}" data-action="chat-tab" data-tab="chat" role="tab" aria-selected="${state.chatTab === 'chat'}">${icon('chat', 15)} 对话</button>
-          <button class="tab ${state.chatTab === 'trace' ? 'active' : ''}" data-action="chat-tab" data-tab="trace" role="tab" aria-selected="${state.chatTab === 'trace'}">${icon('clock', 15)} 轨迹${state.events.length ? `<span class="tab-count">${state.events.length}</span>` : ''}</button>
+          <button class="tab ${state.chatTab === 'trace' ? 'active' : ''}" data-action="chat-tab" data-tab="trace" role="tab" aria-selected="${state.chatTab === 'trace'}">${icon('clock', 15)} 处理记录${state.events.length ? `<span class="tab-count">${state.events.length}</span>` : ''}</button>
         </div>
       </div>
       ${state.chatTab === 'chat' ? `
       <div class="chat-body">
-        <div class="messages ${starting ? 'is-start' : ''}" id="messages"><div class="msg-col">
+        <div class="messages ${starting ? 'is-start' : ''}" id="messages" data-thread="${esc(state.threadId)}"><div class="msg-col">
           ${starting ? startConversationHtml(state.memories) : focusSummaryHtml() + renderMessages()}
         </div></div>
         <div class="composer-zone">
@@ -1920,6 +2304,11 @@ function renderChat() {
             <textarea id="composer-input" class="composer-input" aria-label="消息内容" rows="2"
               placeholder="${p ? '记录进度，或问问项目的下一步…' : '请先添加项目'}"
               ${p ? '' : 'disabled'}>${esc(state.composerDraft)}</textarea>
+            <input id="composer-file-picker" type="file" class="hidden" multiple accept=".txt,.md,.markdown,.csv,.json">
+            ${composerFilesHtml()}
+            ${state.skipTurnMemory ? `<div class="turn-memory-note" role="status">
+              本轮只保留聊天记录。<button class="link-btn" data-action="toggle-turn-memory">恢复记忆写入</button>
+            </div>` : ''}
             <div class="composer-bar">
               <button class="plus-btn" data-action="plus-menu" data-popover aria-label="工具菜单" title="工具菜单">＋</button>
               <button class="model-picker" data-action="picker-open" data-popover aria-label="选择当前模型" title="全应用当前模型">${icon('target', 13)}<span class="m-name">${esc(activeModelLabel())}</span>${icon('chevdown', 12)}</button>
@@ -2001,6 +2390,11 @@ function renderMessages() {
           <div class="md-body">${mdToHtml(m.content)}</div>
           <div class="msg-actions">
             <button class="msg-action-btn" data-action="copy-message" data-message-id="${esc(m.id)}" aria-label="复制回复" title="复制">${icon('copy', 14)}</button>
+            <button class="link-btn" data-action="quote-message" data-message-id="${esc(m.id)}">引用</button>
+            ${item?.event.source_message_id ? `<button class="link-btn" data-action="revise-message"
+              data-message-id="${esc(item.event.source_message_id)}">编辑后重发</button>
+              <button class="link-btn" data-action="regenerate-message"
+                data-message-id="${esc(item.event.source_message_id)}" ${state.activeTurn || state.sending ? 'disabled' : ''}>重新生成</button>` : ''}
             ${item ? `<button class="link-btn" data-action="msg-source" data-event-id="${esc(item.event.id)}">来源</button>` : ''}
             ${state.prefs.showUsage ? usageHtmlFor(m.id) : ''}
           </div>
@@ -2042,7 +2436,7 @@ function usageHtmlFor(messageId) {
   if (u.hit_rate != null) bits.push(`缓存命中 ${u.hit_rate}%`);
   if (u.thinking_level) bits.push(`思考 ${u.thinking_level}`);
   bits.push(`${u.seconds}s`);
-  return `<span class="msg-usage muted">${esc(bits.join(' · '))}</span>`;
+  return `<details class="msg-usage muted"><summary>用量</summary>${esc(bits.join(' · '))}</details>`;
 }
 
 function activeModelLabel() {
@@ -2305,28 +2699,49 @@ function locateEvent(eventId) {
 
 let graphSearchTimer = null;
 
+function rememberedMemoryView(pid) {
+  const view = state.memViewByProject[pid];
+  return ['tasks', 'list', 'review', 'profile', 'graph'].includes(view) ? view : 'tasks';
+}
+
 function renderMemory() {
   const root = document.getElementById('view-memory');
   const p = currentProject();
   if (!p && state.memScope === 'project') { state.memScope = 'personal'; }
+  const active = state.memView;
+  const tabs = [['tasks', '任务'], ['list', '列表'], ['review', '待审核'], ['profile', '画像'], ['graph', '关系图']];
   const head = `<div class="page-head"><h2>项目记忆</h2>
-    <span class="muted">${state.memScope === 'personal' ? '个人画像 · 跨项目' : `当前项目：${esc(p ? p.name : '')}`}</span>
+    <span class="muted">${esc(p?.name || '未选择项目')}</span>
     <span class="spacer"></span>
-    <button class="btn small ${state.memView === 'graph' ? 'primary' : ''}" data-action="mem-view" data-view="graph">关系图</button>
-    <button class="btn small ${state.memView === 'list' ? 'primary' : ''}" data-action="mem-view" data-view="list">列表</button>
-    <button class="btn small" data-action="mem-add-focus">添加记忆</button>
-    <button class="btn small" data-action="mem-refresh">刷新</button></div>`;
-  if (state.memView === 'graph') {
-    root.innerHTML = head + memoryGraphHtml();
+    <button class="btn small primary" data-action="mem-add-focus" ${active === 'tasks' && p ? 'data-kind="task"' : ''}>${active === 'tasks' && p ? '添加任务' : '添加记忆'}</button>
+    <button class="btn small" data-action="${active === 'graph' ? 'graph-refresh' : 'mem-refresh'}">刷新</button></div>`;
+  const nav = `<nav class="memory-nav" aria-label="记忆视图">${tabs.map(([id, label]) =>
+    `<button class="btn small" data-action="mem-view" data-view="${id}" aria-pressed="${id === active}">${label}</button>`).join('')}</nav>`;
+  if (active === 'graph') {
+    const graph = root.querySelector('.graph-page');
+    if (graph && graph.dataset.project === String(state.projectId)) {
+      graph.querySelector('.graph-filters').innerHTML = graphFiltersHtml();
+      graph.querySelector('.graph-body').innerHTML = memoryGraphHtml();
+    } else {
+      root.innerHTML = head + nav + `<div class="graph-page" data-project="${esc(state.projectId)}">
+        <div class="graph-toolbar">
+          <input type="search" id="graph-query" class="mem-search" aria-label="搜索节点" placeholder="搜索节点" value="${esc(state.graphQuery)}">
+          <div class="graph-filters">${graphFiltersHtml()}</div>
+        </div><div class="graph-body">${memoryGraphHtml()}</div></div>`;
+    }
     return;
   }
-  root.innerHTML = head + `<div class="page-scroll"><div class="page-col memory-sections">
-    ${learningHtml()}
-    ${reviewSuggestionsHtml()}
-    ${profileSectionHtml()}
-    ${savedMemorySectionHtml()}
-    ${addMemorySectionHtml()}
-  </div></div>`;
+  const previous = root.querySelector('.page-scroll');
+  const identity = `${state.projectId}:${active}`;
+  const scrollTop = previous?.dataset.identity === identity ? previous.scrollTop : 0;
+  let body;
+  if (active === 'tasks') body = taskListHtml();
+  else if (active === 'review') body = reviewSuggestionsHtml();
+  else if (active === 'profile') body = profileSectionHtml();
+  else body = learningHtml() + reviewSuggestionsHtml() + profileSectionHtml() + savedMemorySectionHtml();
+  root.innerHTML = head + nav + `<div class="page-scroll" data-identity="${esc(identity)}">
+    <div class="page-col memory-sections">${body}</div></div>`;
+  root.querySelector('.page-scroll').scrollTop = scrollTop;
 }
 
 /* ---------- 记忆关系图 ---------- */
@@ -2334,11 +2749,11 @@ function renderMemory() {
 let graphRequest = 0;
 async function loadMemoryGraph() {
   const request = ++graphRequest;
-  state.graphLoading = true; state.graphError = ''; state.graph = null;
+  state.graphLoading = true; state.graphError = '';
   if (state.view === 'memory' && state.memView === 'graph') renderMemory();
   try {
     const params = new URLSearchParams({
-      scope: state.memScope, status: state.graphStatus, limit: '160', expand: '1' });
+      scope: state.memScope, status: state.graphStatus, limit: '160' });
     if (state.memScope === 'project' && state.projectId) params.set('project_id', state.projectId);
     if (state.graphKind) params.set('kind', state.graphKind);
     if (state.graphQuery) params.set('q', state.graphQuery);
@@ -2348,8 +2763,10 @@ async function loadMemoryGraph() {
   } catch (err) {
     if (request === graphRequest) state.graphError = err.message || '图加载失败';
   } finally {
-    if (request === graphRequest) state.graphLoading = false;
-    if (state.view === 'memory' && state.memView === 'graph') renderMemory();
+    if (request === graphRequest) {
+      state.graphLoading = false;
+      if (state.view === 'memory' && state.memView === 'graph') renderMemory();
+    }
   }
 }
 
@@ -2358,10 +2775,18 @@ function memoryGraphHtml() {
     return `<div class="empty-tip">关系图加载失败：${esc(state.graphError)}<br>
       <button class="btn small" data-action="graph-refresh">重试</button></div>`;
   }
-  if (state.graphLoading || !state.graph) {
-    return '<div class="empty-tip">正在加载记忆关系图…</div>';
+  if (!state.graph) {
+    return '<div class="empty-tip" role="status">正在加载记忆关系图…</div>';
   }
-  const g = state.graph;
+  const focus = state.graphFocus;
+  const fullGraph = state.graph;
+  const neighbors = new Set([focus]);
+  for (const e of fullGraph.edges) {
+    if (e.source === focus) neighbors.add(e.target);
+    if (e.target === focus) neighbors.add(e.source);
+  }
+  const local = document.body.classList.contains('narrow') && fullGraph.nodes.some(n => n.id === focus);
+  const g = local ? { ...fullGraph, nodes: fullGraph.nodes.filter(n => neighbors.has(n.id)) } : fullGraph;
   const pos = graphLayout(g);
   const v = state.graphView;
   const nodeById = new Map(g.nodes.map((n) => [n.id, n]));
@@ -2376,54 +2801,54 @@ function memoryGraphHtml() {
     return `<g class="graph-edge ${cls}" data-action="graph-edge" data-edge-id="${esc(e.id)}">
       <line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"></line>${label}</g>`;
   }).join('');
-  const focus = state.graphFocus;
-  const neighbors = new Set([focus]);
-  for (const e of g.edges) {
-    if (e.source === focus) neighbors.add(e.target);
-    if (e.target === focus) neighbors.add(e.source);
-  }
   const nodes = g.nodes.map((n) => {
     const pt = pos[n.id];
     if (!pt) return '';
     const dim = focus && !neighbors.has(n.id) ? ' dim' : '';
     return `<g class="graph-node ${esc(n.type)} ${esc(n.kind || '')} ${esc(n.status)}${dim}"
-        transform="translate(${pt.x},${pt.y})" data-action="graph-node" data-node-id="${esc(n.id)}" tabindex="0" role="button">
+        transform="translate(${pt.x},${pt.y})" data-action="graph-node" data-node-id="${esc(n.id)}"
+        aria-label="${esc(n.title)}" tabindex="0" role="button"><title>${esc(n.title)}</title>
       <rect x="-78" y="-27" width="156" height="54" rx="12"></rect>
       <text class="node-title" y="-3">${esc((n.title || '').slice(0, 16))}</text>
       <text class="node-sub" y="16">${esc(nodeSub(n))}</text>
     </g>`;
   }).join('');
+  const drawer = focus && nodeById.has(focus) ? graphDetailHtml(g, nodeById) : '';
+  const coordinates = Object.values(pos);
+  const left = Math.min(-130, ...coordinates.map(p => p.x - 110));
+  const right = Math.max(130, ...coordinates.map(p => p.x + 110));
+  const top = Math.min(-95, ...coordinates.map(p => p.y - 55));
+  const bottom = Math.max(95, ...coordinates.map(p => p.y + 55));
+  return `<div class="graph-canvas" id="graph-canvas" aria-busy="${state.graphLoading}">
+    <svg viewBox="${left} ${top} ${right - left} ${bottom - top}" preserveAspectRatio="xMidYMid meet">
+      <g transform="translate(${v.x},${v.y}) scale(${v.k})">${edges}${nodes}</g>
+    </svg>
+    <div class="graph-tools">
+      <button class="btn small" data-action="graph-zoom" data-delta="0.15">放大</button>
+      <button class="btn small" data-action="graph-zoom" data-delta="-0.15">缩小</button>
+      <button class="btn small" data-action="graph-fit">适配</button>
+      ${focus ? '<button class="btn small" data-action="graph-clear-focus">全图</button>' : ''}
+    </div>
+    ${local ? '<div class="graph-notice">当前节点与直接关联</div>' :
+      g.truncated ? '<div class="graph-notice">仅显示部分节点，请缩小筛选范围或切换列表。</div>' : ''}
+    ${!g.nodes.length ? '<div class="graph-notice">当前筛选下没有记忆节点。</div>' : ''}
+  </div>${drawer}`;
+}
+
+function graphFiltersHtml() {
   const kinds = [['', '全部类型'], ['task', '任务'], ['focus', '优先事项'],
                  ['decision', '决定'], ['report_preference', '周报偏好']];
   if (state.memScope === 'personal') kinds.splice(0, kinds.length,
     ['', '全部'], ['preference', '偏好'], ['habit', '习惯'], ['goal', '目标'],
     ['fact', '事实'], ['experience', '经历']);
-  const drawer = graphDetailHtml(g, nodeById);
-  return `<div class="graph-page">
-    <div class="graph-toolbar">
+  return `
       <button class="chip ${state.memScope === 'project' ? 'active' : ''}" data-action="mem-scope" data-scope="project">项目记忆</button>
       <button class="chip ${state.memScope === 'personal' ? 'active' : ''}" data-action="mem-scope" data-scope="personal">个人画像</button>
-      <input type="text" id="graph-query" class="mem-search" placeholder="搜索节点" value="${esc(state.graphQuery)}">
       ${kinds.map(([k, l]) => `<button class="chip ${state.graphKind === k ? 'active' : ''}" data-action="graph-kind" data-kind="${k}">${l}</button>`).join('')}
       <button class="chip ${state.graphStatus === 'active' ? 'active' : ''}" data-action="graph-status" data-status="active">有效</button>
       <button class="chip ${state.graphStatus === 'archived' ? 'active' : ''}" data-action="graph-status" data-status="archived">已归档</button>
       <button class="chip ${state.graphStatus === 'pending' ? 'active' : ''}" data-action="graph-status" data-status="pending">待审核</button>
-      <span class="spacer"></span>
-      <button class="btn small" data-action="graph-zoom" data-delta="0.15">放大</button>
-      <button class="btn small" data-action="graph-zoom" data-delta="-0.15">缩小</button>
-      <button class="btn small" data-action="graph-fit">适配</button>
-      <button class="btn small" data-action="graph-refresh">刷新</button>
-    </div>
-    <div class="graph-body">
-      <div class="graph-canvas" id="graph-canvas">
-        <svg viewBox="-500 -400 1000 800" preserveAspectRatio="xMidYMid meet">
-          <g transform="translate(${v.x},${v.y}) scale(${v.k})">${edges}${nodes}</g>
-        </svg>
-        ${!g.nodes.length ? '<div class="empty-tip">当前筛选下没有记忆节点。可以切换范围或列表视图添加记忆。</div>' : ''}
-      </div>
-      ${drawer}
-    </div>
-  </div>`;
+      `;
 }
 
 function nodeSub(n) {
@@ -2431,7 +2856,7 @@ function nodeSub(n) {
                    report_preference: '周报偏好', preference: '偏好', habit: '习惯',
                    goal: '目标', fact: '事实', experience: '经历' };
   const statusZh = { active: '有效', archived: '已归档', pending: '待审核', source: '来源' };
-  const bits = [kindZh[n.kind] || n.type, statusZh[n.status] || n.status];
+  const bits = n.type === 'message' ? ['聊天原话'] : [kindZh[n.kind] || n.type, statusZh[n.status] || n.status];
   if (n.meta && n.meta.progress) {
     bits.push({ todo: '待办', doing: '进行中', blocked: '阻塞', done: '完成',
                 cancelled: '取消' }[n.meta.progress] || n.meta.progress);
@@ -2450,21 +2875,18 @@ function graphLayout(g) {
     else if (n.kind === 'task') groups.task.push(n);
     else groups.other.push(n);
   }
-  const pos = {};
-  const ring = (arr, radius, start = -Math.PI / 2) => {
-    arr.forEach((n, i) => {
-      const a = start + (i / Math.max(arr.length, 1)) * Math.PI * 2;
-      pos[n.id] = { x: Math.cos(a) * radius, y: Math.sin(a) * radius };
-    });
-  };
-  if (groups.focus.length) {
-    groups.focus.forEach((n, i) => { pos[n.id] = { x: 0, y: i * 10 }; });
+  const pos = Object.create(null);
+  let row = 0;
+  for (const nodes of Object.values(groups)) {
+    const columns = Math.min(5, Math.ceil(Math.sqrt(nodes.length * 1.6)));
+    for (const [index, node] of nodes.entries()) {
+      const rowStart = Math.floor(index / columns) * columns;
+      const rowLength = Math.min(columns, nodes.length - rowStart);
+      pos[node.id] = { x: (index % columns - (rowLength - 1) / 2) * 184,
+        y: (row + Math.floor(index / columns)) * 82 };
+    }
+    if (nodes.length) row += Math.ceil(nodes.length / columns);
   }
-  ring(groups.task, 155);
-  ring(groups.other, 265);
-  ring(groups.profile, 335);
-  ring(groups.review, 385);
-  ring(groups.message, 450);
   return pos;
 }
 
@@ -2503,7 +2925,8 @@ function graphDetailHtml(g, nodeById) {
       ${isProfile ? `<button class="btn small" data-action="profile-edit" data-id="${esc(itemId)}">编辑</button>
         <button class="btn small" data-action="profile-history" data-id="${esc(itemId)}">历史</button>
         <button class="btn small danger" data-action="profile-archive" data-id="${esc(itemId)}">归档</button>` : ''}
-      ${(isMemory || isProfile) ? `<button class="btn small primary" data-action="graph-add-relation">添加关联</button>` : ''}
+      ${(isMemory || isProfile) ? `<button class="btn small" data-action="graph-expand-focus">展开来源</button>
+        <button class="btn small primary" data-action="graph-add-relation">添加关联</button>` : ''}
       <button class="btn small" data-action="graph-clear-focus">取消聚焦</button>
     </div>
   </div>`;
@@ -2569,7 +2992,7 @@ function profileSectionHtml() {
 }
 
 function savedMemorySectionHtml() {
-  const filters = [['project', '本项目记录'], ['personal', '个人画像'],
+  const filters = [['project', '本项目记录'], ['decision', '项目决定'], ['personal', '个人画像'],
                    ['active', '有效'], ['archived', '已归档']];
   return `<div class="card mem-section" id="mem-saved">
     <div class="mem-title" style="justify-content:space-between">
@@ -2587,82 +3010,81 @@ function savedMemorySectionHtml() {
 }
 
 function addMemorySectionHtml() {
-  const a = state.memAdd || { scope: 'project', kind: 'task', dimension: 'preference' };
+  const a = state.memAdd;
+  const draft = memoryDrafts.get(memoryDraftKey()) || {};
+  const value = (name, fallback = '') => esc(draft[`mem-add-${name}`] ?? fallback);
+  const choices = (options, selected, action, field) => options.map(([key, label]) =>
+    `<button class="btn small ${selected === key ? 'primary' : ''}" data-action="${action}"
+      data-${field}="${key}">${esc(label)}</button>`).join('');
+  const personal = a.scope === 'personal';
   const kinds = [['task', '任务'], ['decision', '决定'], ['report_preference', '周报偏好']];
-  const dims = [['preference', '偏好'], ['habit', '习惯'], ['goal', '目标'],
-                ['fact', '事实'], ['experience', '经历']];
-  let fields = '';
-  if (a.scope === 'project') {
-    if (a.kind === 'task') {
-      fields = `<label class="field"><span>任务标题</span><input type="text" id="mem-add-title" placeholder="例如：接入导出"></label>
-        <label class="field"><span>状态</span><select id="mem-add-status">
-          <option value="todo">待办</option><option value="doing">进行中</option>
-          <option value="blocked">阻塞</option><option value="done">已完成</option>
-          <option value="cancelled">已取消</option></select></label>`;
-    } else if (a.kind === 'decision') {
-      fields = `<label class="field"><span>决定内容</span><input type="text" id="mem-add-text" placeholder="例如：用 SQLite 保存配置"></label>
-        <label class="field"><span>理由（可空）</span><input type="text" id="mem-add-reason"></label>`;
-    } else {
-      fields = `<label class="field"><span>栏目（逗号分隔）</span>
-        <input type="text" id="mem-add-sections" value="已完成, 阻塞, 下一步"></label>`;
-    }
+  let fields;
+  if (personal) {
+    fields = `<label class="field"><span>画像内容</span><input id="mem-add-text" value="${value('text')}"></label>`;
+  } else if (a.kind === 'task') {
+    fields = `<label class="field"><span>任务标题</span><input id="mem-add-title" value="${value('title')}"></label>
+      <label class="field"><span>状态</span><select id="mem-add-status">
+        ${Object.entries(TASK_STATUS_ZH).map(([key, label]) =>
+          `<option value="${key}" ${value('status', 'todo') === key ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+      </select></label>`;
+  } else if (a.kind === 'decision') {
+    fields = `<label class="field"><span>决定内容</span><input id="mem-add-text" value="${value('text')}"></label>
+      <label class="field"><span>理由（可选）</span><input id="mem-add-reason" value="${value('reason')}"></label>`;
   } else {
-    fields = `<label class="field"><span>内容</span><input type="text" id="mem-add-text" placeholder="例如：习惯用表格看对比"></label>`;
+    fields = `<label class="field"><span>栏目（以逗号分隔）</span>
+      <input id="mem-add-sections" value="${value('sections', '已完成, 阻塞, 下一步')}"></label>`;
   }
-  return `<div class="card mem-section" id="mem-add">
-    <div class="mem-title" style="justify-content:space-between">
-      <h3 style="margin:0;font-size:14px">添加记忆</h3>
-      <span class="small-text muted">面板添加会记录来源；个人画像的强化仍来自真实会话</span>
-    </div>
+  return `<fieldset id="mem-add" ${savingMemoryDrafts.has(memoryDraftKey()) ? 'disabled' : ''}>
     <div class="settings-row"><span>作用范围</span>
-      <button class="btn small ${a.scope === 'project' ? 'primary' : ''}" data-action="mem-add-scope" data-scope="project">本项目</button>
-      <button class="btn small ${a.scope === 'personal' ? 'primary' : ''}" data-action="mem-add-scope" data-scope="personal">个人跨会话</button>
+      ${state.projectId ? choices([['project', '本项目']], a.scope, 'mem-add-scope', 'scope') : ''}
+      ${choices([['personal', '个人跨会话']], a.scope, 'mem-add-scope', 'scope')}
     </div>
-    ${a.scope === 'project' ? `<div class="settings-row"><span>类型</span>
-      ${kinds.map(([k, l]) => `<button class="btn small ${a.kind === k ? 'primary' : ''}"
-        data-action="mem-add-kind" data-kind="${k}">${l}</button>`).join('')}</div>`
-      : `<div class="settings-row"><span>画像类别</span>
-      ${dims.map(([k, l]) => `<button class="btn small ${a.dimension === k ? 'primary' : ''}"
-        data-action="mem-add-dimension" data-dimension="${k}">${l}</button>`).join('')}</div>`}
+    <div class="settings-row"><span>${personal ? '画像类别' : '类型'}</span>
+      ${personal ? choices(Object.entries(DIMENSION_ZH), a.dimension, 'mem-add-dimension', 'dimension')
+        : choices(kinds, a.kind, 'mem-add-kind', 'kind')}
+    </div>
     <div class="form-grid">${fields}</div>
-    <div class="config-actions"><button class="btn primary" data-action="mem-add-submit">保存记忆</button></div>
-  </div>`;
+    <div class="memory-editor-error" role="alert">${uncertainMemoryDrafts.has(memoryDraftKey()) ? '保存结果待确认，请先刷新记忆核对。' : ''}</div>
+  </fieldset>`;
 }
 
 function reviewSuggestionsHtml() {
-  if (!state.reviewItems.length) {
-    return `<div class="card review-section">
-      <div class="mem-title" style="justify-content:space-between">
-        <h3 style="margin:0;font-size:14px">待审核建议</h3><span class="small-text muted">0</span></div>
-      <div class="empty-tip small-text">暂无待审核建议。低置信、敏感或全人工审核模式下的候选会出现在这里。</div>
-    </div>`;
-  }
-  const cards = state.reviewItems.map((it) => {
-    const pl = it.payload || {};
-    const isProfile = pl.type === 'profile';
-    const quotes = (it.evidence || []).slice(0, 1).map((e) =>
-      `<div class="source-quote">${esc(e.quote || '')}</div>`).join('');
-    return `<div class="card review-card">
-      <div class="mem-title">${isProfile ? '<span class="badge blue">画像</span>' : kindBadge(pl.kind)}
-        <span class="badge amber">待审核建议</span>
+  const items = state.reviewTarget
+    ? state.reviewItems.filter(it => it.id === state.reviewTarget) : state.reviewItems;
+  const cards = items.map(it => {
+    const pl = it.payload;
+    const scopeKnown = pl.scope === 'personal' || pl.scope === 'project';
+    const quotes = (it.evidence || []).map(e =>
+      `<blockquote class="source-quote">${esc(e.quote || '')}
+        ${e.message_id ? `<button class="link-btn" data-action="goto-source-message" data-message-id="${esc(e.message_id)}">查看原话</button>` : ''}
+      </blockquote>`).join('');
+    const status = { pending: '待审核', rejected: '已拒绝', edited: '已编辑并批准', approved: '已批准' };
+    const source = state.projects.find(p => p.id === it.project_id)?.name || '来源项目不可用';
+    return `<div class="card review-card" tabindex="-1" data-review-id="${esc(it.id)}">
+      <div class="mem-title">${pl.type === 'profile' ? '<span class="badge blue">画像</span>' : kindBadge(pl.kind)}
+        <span class="badge ${it.status === 'pending' ? 'amber' : 'gray'}">${esc(status[it.status] || '状态待确认')}</span>
         <span class="small-text muted">${esc(it.pending_reason || '')}</span></div>
       <div class="mem-summary">${esc(payloadSummary(pl))}</div>
+      <div class="mem-meta">来源 ${esc(source)} · ${scopeKnown
+        ? (pl.scope === 'personal' ? '保存到个人记忆' : '保存到本项目')
+        : '保存范围待核对，可回到原消息重新提取'}</div>
       ${quotes}
-      <div class="mem-actions" style="margin-top:8px;max-width:none;justify-content:flex-start">
-        <button class="btn small primary" data-action="review-approve" data-id="${esc(it.id)}">批准</button>
-        <button class="btn small" data-action="review-edit" data-id="${esc(it.id)}">编辑后批准</button>
+      ${it.status === 'pending' ? `<div class="mem-actions">
+        <button class="btn small primary" data-action="review-approve" data-id="${esc(it.id)}" ${scopeKnown ? '' : 'disabled'}>批准</button>
+        <button class="btn small" data-action="review-edit" data-id="${esc(it.id)}" ${scopeKnown ? '' : 'disabled'}>编辑后批准</button>
         <button class="btn small danger" data-action="review-reject" data-id="${esc(it.id)}">拒绝</button>
-      </div>
+      </div>` : ''}
     </div>`;
   }).join('');
-  const more = '';
   return `<div class="card review-section">
-    <div class="mem-title" style="justify-content:space-between">
-      <h3 style="margin:0;font-size:14px">待审核建议 · ${state.reviewItems.length}</h3>
-      <span class="small-text muted">批准后立即写入</span>
+    <div class="mem-title"><h3>待审核建议</h3>
+      <button class="btn small" data-action="review-scope" data-scope="project" aria-pressed="${state.reviewScope === 'project'}" ${state.projectId ? '' : 'disabled'}>本项目</button>
+      <button class="btn small" data-action="review-scope" data-scope="personal" aria-pressed="${state.reviewScope === 'personal'}">个人</button>
     </div>
-    <p class="small-text muted" style="margin:6px 0 10px">低置信、敏感或全人工模式下的候选需要你确认后才会写入；批准会复用原话与来源。</p>
-    ${cards}${more}
+    ${state.reviewTarget ? '<button class="btn small" data-action="review-show-all">查看全部待审核</button>' : ''}
+    ${state.reviewError ? `<div class="empty-tip" role="alert">${esc(state.reviewError)}
+      <button class="btn small" data-action="mem-refresh">重试</button></div>`
+      : cards || `<div class="empty-tip" role="status">${state.reviewLoading ? '正在加载建议…' : '暂无待审核建议'}</div>`}
   </div>`;
 }
 
@@ -2705,6 +3127,7 @@ function renderMemoryItems() {
     ? ((state.memoriesArchived && state.memoriesArchived.items) || [])
     : (state.memories.items || []);
   if (state.memFilter === 'personal') items = [];
+  if (state.memFilter === 'decision') items = items.filter(it => it.kind === 'decision');
   const q = state.memQuery.trim().toLowerCase();
   if (q) {
     items = items.filter((it) => valueSummary(it.kind, it.value).toLowerCase().includes(q)
@@ -2720,7 +3143,7 @@ function renderMemoryItems() {
        </div>`
     : '<div class="small-text muted">暂无个人默认偏好。可在「添加记忆」或设置页的周报与导出中创建。</div>';
   const rows = items.map((it) => `
-    <div class="card mem-item">
+    <div class="card mem-item" data-memory-id="${esc(it.id)}">
       <div class="mem-main">
         <div class="mem-title">${kindBadge(it.kind)}
           ${it.kind === 'focus' && it.value.task_id == null ? '<span class="badge gray">未设置</span>' : ''}
@@ -2757,14 +3180,61 @@ function renderMemoryItems() {
 
 // ---------- 待审队列 ----------
 
+let reviewRequest = 0;
+const reviewing = new Set();
+
+function reviewQuery(scope, pid) {
+  const params = new URLSearchParams({scope});
+  if (scope === 'project' && pid != null) params.set('project_id', pid);
+  return params;
+}
+
+function openReviewQueue(scope = 'project', target = null) {
+  state.reviewScope = state.projectId ? scope : 'personal';
+  state.reviewTarget = Number(target) || null;
+  state.reviewItems = [];
+  state.reviewError = '';
+  state.reviewLoading = true;
+  state.memView = 'review';
+  if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); }
+  switchView('memory');
+}
+
 async function loadReview() {
+  const request = ++reviewRequest;
+  const pid = state.projectId;
+  const scope = pid ? state.reviewScope : 'personal';
+  const target = state.reviewTarget;
+  const params = reviewQuery(scope, pid);
+  state.reviewLoading = true;
+  state.reviewError = '';
   try {
-    const data = await api('/api/review?status=pending');
-    state.reviewItems = data.items || [];
-    state.reviewPending = data.pending || 0;
-    renderSidebar();
-    if (state.view === 'memory' && state.memTab === 'review') renderMemory();
-  } catch (err) { handleApiError(err); }
+    const [queue, count] = await Promise.all([
+      api(`/api/review?${params}`),
+      scope === 'project' || !pid ? null : api(`/api/review?${reviewQuery('project', pid)}`),
+    ]);
+    if (request !== reviewRequest || pid !== state.projectId) return;
+    state.reviewPending = (count || queue).pending || 0;
+    state.reviewItems = queue.items || [];
+    if (target && !state.reviewItems.some(it => it.id === target)) {
+      const detail = await api(`/api/review/${target}?${params}`);
+      if (request !== reviewRequest || pid !== state.projectId) return;
+      state.reviewItems = [detail];
+    }
+  } catch (err) {
+    if (request === reviewRequest && pid === state.projectId) state.reviewError = errorText(err);
+  } finally {
+    if (request === reviewRequest && pid === state.projectId) {
+      state.reviewLoading = false;
+      renderSidebar();
+      if (state.view === 'memory' && ['review', 'list'].includes(state.memView)) {
+        const shouldFocus = target && state.memView === 'review' &&
+          (document.activeElement === document.body || document.activeElement.closest('.review-card'));
+        renderMemory();
+        if (shouldFocus) document.querySelector(`[data-review-id="${target}"]`)?.focus();
+      } else if (state.view === 'chat' && !document.getElementById('composer-input')?.matches(':focus')) renderChat();
+    }
+  }
 }
 
 function payloadSummary(pl) {
@@ -2773,41 +3243,26 @@ function payloadSummary(pl) {
   return valueSummary(pl.kind, pl.value);
 }
 
-function renderReviewTab() {
-  if (!state.reviewItems.length) {
-    return '<div class="empty-tip">暂无待审候选。<br>低置信、敏感或全人工审核模式下的候选会出现在这里。</div>';
-  }
-  return state.reviewItems.map((it) => {
-    const pl = it.payload || {};
-    const isProfile = pl.type === 'profile';
-    const quotes = (it.evidence || []).map((e) =>
-      `<div class="source-quote">${esc(e.quote || '')}
-        <div class="small-text muted">消息 #${esc(e.message_id)}${e.qualified === false ? ' · 证据不合格' : ''}</div>
-      </div>`).join('');
-    return `<div class="card review-card">
-      <div class="mem-title">${isProfile ? '<span class="badge blue">画像</span>' : kindBadge(pl.kind)}
-        <span class="badge amber">待审</span><span class="small-text muted">#${esc(it.id)}</span></div>
-      <div class="mem-summary">${esc(payloadSummary(pl))}</div>
-      ${quotes}
-      <div class="mem-meta">原因：${esc(it.pending_reason || '未知')} · ${esc(fmtTime(it.created_at))}</div>
-      <div class="mem-actions" style="margin-top:8px;max-width:none;justify-content:flex-start">
-        <button class="btn small primary" data-action="review-approve" data-id="${esc(it.id)}">批准</button>
-        <button class="btn small" data-action="review-edit" data-id="${esc(it.id)}">编辑后批准</button>
-        <button class="btn small danger" data-action="review-reject" data-id="${esc(it.id)}">拒绝</button>
-      </div>
-    </div>`;
-  }).join('');
-}
-
 async function decideReview(id, action, edits) {
+  const pid = state.projectId;
+  const scope = pid ? state.reviewScope : 'personal';
+  if (!state.reviewItems.some(it => it.id === id && it.status === 'pending') || reviewing.has(id)) return;
+  reviewing.add(id);
+  document.querySelectorAll(`[data-review-id="${id}"] button[data-id]`).forEach(btn => { btn.disabled = true; });
   try {
-    await api(`/api/review/${id}/decide`, { method: 'POST', body: { action, edits } });
-    toast(action === 'reject' ? '已拒绝（相同候选不再复活）' : action === 'edit' ? '已编辑后批准' : '已批准写入', 'success');
+    await api(`/api/review/${id}/decide?${reviewQuery(scope, pid)}`, { method: 'POST', body: { action, edits } });
+    if (pid !== state.projectId) return;
+    toast(action === 'reject' ? '已拒绝' : '已批准写入', 'success');
     invalidateMemories();
-    await loadReview();
-    await loadProfile();
-    if (state.projectId) await loadMemories().catch(() => {});
-  } catch (err) { handleApiError(err); }
+    await Promise.all([loadReview(), loadProfile(), pid ? loadMemories().catch(() => {}) : null]);
+  } catch (err) {
+    if (pid === state.projectId) {
+      handleApiError(err);
+      await loadReview();
+    }
+  } finally {
+    reviewing.delete(id);
+  }
 }
 
 function openReviewEdit(id) {
@@ -2858,10 +3313,12 @@ async function submitReviewEdit() {
 async function loadProfile() {
   try {
     const pid = state.projectId;
-    const data = await api(`/api/profile?project_id=${pid || ''}&include_archived=false`);
+    const params = new URLSearchParams({include_archived: 'false'});
+    if (pid) params.set('project_id', pid);
+    const data = await api(`/api/profile?${params}`);
     if (pid !== state.projectId) return;
     state.profileClaims = data.claims || [];
-    if (state.view === 'memory' && state.memTab === 'profile') renderMemory();
+    if (state.view === 'memory' && ['profile', 'list'].includes(state.memView)) renderMemory();
   } catch (err) { handleApiError(err); }
 }
 
@@ -2869,7 +3326,7 @@ function renderProfileTab() {
   if (!state.profileClaims.length) {
     return '<div class="empty-tip">暂无画像 claim。<br>对话中表达的偏好/习惯/目标/事实/经历经提取与审核后出现在这里。</div>';
   }
-  return state.profileClaims.map((c) => `<div class="card mem-item">
+  return state.profileClaims.map((c) => `<div class="card mem-item" data-profile-id="${esc(c.id)}">
     <div class="mem-main">
       <div class="mem-title"><span class="badge blue">${esc(DIMENSION_ZH[c.dimension] || c.dimension)}</span>
         <span class="badge gray">${c.scope === 'personal' ? '个人' : '项目'}</span>
@@ -2984,45 +3441,84 @@ async function openProfileHistory(id) {
 
 // ---------- 周报 ----------
 
+function reportRange(preset) {
+  const [monday, sunday] = defaultWeek();
+  if (preset === 'last-week') return [addDays(monday, -7), addDays(sunday, -7)];
+  if (preset === 'last-seven') {
+    const today = fmtDateInput(new Date());
+    return [addDays(today, -6), today];
+  }
+  return [monday, sunday];
+}
+
 function renderReport() {
   if (state.view !== 'report') return;
   const root = document.getElementById('view-report');
   const p = currentProject();
   if (!p) { root.innerHTML = '<div class="empty-tip">请先在左侧工作区添加项目。</div>'; return; }
+  const busy = reportSubmissions.get(p.id)?.busy;
+  const preview = state.reportPreview?.pid === p.id && state.reportPreview.start === state.reportStart &&
+    state.reportPreview.end === state.reportEnd ? state.reportPreview : null;
+  const previewData = preview?.data;
+  const scroll = root.querySelector('.page-scroll')?.scrollTop ?? 0;
   const runItems = state.runs.map((r) => `
-    <div class="run-item ${r.id === state.selectedRunId ? 'active' : ''}" data-action="report-select-run" data-id="${esc(r.id)}">
-      <div class="run-line"><span>#${esc(r.id)}</span>${runStatusBadge(r.status)}
-        <span class="small-text muted">${esc(r.start_date)} ~ ${esc(addDays(r.end_date, -1))}</span></div>
-      <div class="run-time">${esc(fmtTime(r.created_at))}</div>
-      <button class="thread-more run-more" data-action="run-more" data-run-id="${esc(r.id)}" data-popover aria-label="运行操作" title="运行操作">⋯</button>
+    <div class="run-item ${r.id === state.selectedRunId ? 'active' : ''}">
+      <button class="run-select" data-action="report-select-run" data-id="${esc(r.id)}"
+        aria-pressed="${r.id === state.selectedRunId}">
+        <span class="run-line"><strong>${esc(r.title || `周报 #${r.id}`)}</strong>${runStatusBadge(r.status)}</span>
+        <span class="run-time">${esc(r.start_date)} 至 ${esc(addDays(r.end_date, -1))}</span>
+      </button>
+      <button class="thread-more run-more" data-action="run-more" data-run-id="${esc(r.id)}" data-popover aria-label="周报操作" title="周报操作">⋯</button>
     </div>`).join('');
   root.innerHTML = `
-    <div class="page-head"><h2>周报任务</h2><span class="muted">当前项目：${esc(p.name)}</span>
+    <div class="page-head"><h2>项目周报</h2><span class="muted">${esc(p.name)}</span>
       <span class="spacer"></span><button class="btn small" data-action="report-refresh">刷新</button></div>
     <div class="page-scroll">
       <div class="card report-controls">
+        <div class="report-presets">
+          ${[['week', '本周'], ['last-week', '上周'], ['last-seven', '最近七天']].map(([key,label]) => {
+            const [start,end] = reportRange(key);
+            return `<button class="btn small" data-action="report-preset" data-range="${key}"
+              aria-pressed="${start === state.reportStart && end === state.reportEnd}">${label}</button>`;
+          }).join('')}
+          <span class="small-text muted">栏目 ${esc((state.memories?.effective_report_preference?.value?.sections || ['已完成','阻塞','下一步']).join('、'))}</span>
+        </div>
         <label class="field"><span>开始日期</span><input type="date" id="report-start" data-change="report-start" value="${esc(state.reportStart)}"></label>
         <label class="field"><span>结束日期（含当日）</span><input type="date" id="report-end" data-change="report-end" value="${esc(state.reportEnd)}"></label>
-        <button class="btn primary" data-action="report-generate" ${state.reportBusy ? 'disabled' : ''}>${state.reportBusy ? '提交中…' : '生成周报'}</button>
-        <span class="small-text muted">默认本地时区本周一至周日；提交时结束日按排他上界 +1 天。</span>
+        <button class="btn" data-action="report-preview" ${preview?.busy ? 'disabled' : ''}>预览资料</button>
+        <button class="btn primary" data-action="report-generate" ${busy ? 'disabled' : ''}>${busy ? '提交中…' : '生成周报'}</button>
+        ${preview ? `<div class="report-preview-counts small-text muted" role="status">
+          ${preview.busy ? '正在统计资料…' : preview.error ? '暂时无法统计资料' :
+            `未完成任务 ${esc(previewData.active_tasks)} 项 · 区间内完成 ${esc(previewData.completed_in_range)} 项
+             · 笔记 ${esc(previewData.notes ?? '无法统计')} · Git 提交 ${esc(previewData.commits ?? '无法统计')}
+             <br>预览范围最多 20 篇笔记和 50 条提交。
+             ${previewData.gaps?.length ? `<br>${esc(previewData.gaps.join('。'))}` : ''}`}
+        </div>` : ''}
       </div>
       <div class="report-body">
-        <div class="card run-list"><h3>运行记录</h3>${runItems || '<div class="empty-tip small-text">暂无运行记录</div>'}</div>
+        <div class="card run-list"><h3>历史周报</h3>${runItems || '<div class="empty-tip small-text">本项目还没有周报</div>'}</div>
         <div class="card run-detail">${renderRunDetail()}</div>
       </div>
     </div>`;
+  root.querySelector('.page-scroll').scrollTop = scroll;
   if (state.reportFocusRef) {
     const ref = root.querySelector(`[data-ref-id="${CSS.escape(state.reportFocusRef)}"]`);
     if (ref) {
       ref.scrollIntoView({ block: 'center' });
       ref.classList.add('flash');
+      ref.focus({ preventScroll: true });
     }
+    state.reportFocusRef = null;
   }
 }
 
 function renderRunDetail() {
   const run = state.runDetail;
-  if (!run) return '<div class="empty-tip">选择左侧运行查看进度，或点击「生成周报」。</div>';
+  if (state.runError) return `<div class="empty-tip" role="alert">${esc(state.runError)}
+    <button class="btn small" data-action="report-select-run" data-id="${esc(state.selectedRunId)}">重新加载</button></div>`;
+  if (!run) return state.selectedRunId
+    ? '<div class="empty-tip" role="status">正在加载周报…</div>'
+    : '<div class="empty-tip">选择一份历史周报，或生成新的周报。</div>';
   const steps = (run.steps || []).map((s) => `
     <div class="step">
       <span class="dot ${esc(s.status)}"></span>
@@ -3030,58 +3526,73 @@ function renderRunDetail() {
       <span class="badge ${{ pending: 'gray', running: 'blue', succeeded: 'green', failed: 'red' }[s.status] || 'gray'}">${esc(STEP_STATUS_ZH[s.status] || s.status)}</span>
       <span class="step-detail">${esc(s.detail || '')}${s.at ? ` · ${esc(fmtTime(s.at))}` : ''}</span>
     </div>`).join('');
-  let html = `<h3>运行 #${esc(run.id)} ${runStatusBadge(run.status)}
+  let html = `<h3>${esc(run.title || `周报 #${run.id}`)} ${runStatusBadge(run.status)}
     <span class="small-text muted">${esc(run.start_date)} ~ ${esc(addDays(run.end_date, -1))}</span>
     <button class="icon-btn" data-action="run-more" data-run-id="${esc(run.id)}" data-popover aria-label="运行操作" title="运行操作">⋯</button></h3>
-    ${run.title ? `<div class="small-text muted">名称：${esc(run.title)}</div>` : ''}
-    <div class="steps">${steps}</div>`;
+    ${run.status !== 'succeeded' ? `<div class="steps">${steps}</div>` : ''}`;
   if (run.status === 'failed') {
     const advice = ADVICE[run.error_code];
     html += `<div class="error-card">
       <div class="err-title">${esc(ERROR_ZH[run.error_code] || run.error_code || '运行失败')}</div>
       ${advice ? `<div class="err-detail">${esc(advice.action)}</div>` : ''}
-      <button class="btn small" data-action="report-retry" data-run-id="${esc(run.id)}">重试（沿用原请求）</button>
+      <button class="btn small" data-action="report-retry" data-run-id="${esc(run.id)}" ${reportSubmissions.get(run.project_id)?.busy ? 'disabled' : ''}>重试</button>
     </div>`;
   }
   if (run.status === 'succeeded' && state.runFile) {
     html += `<div class="report-actions">
-      <button class="btn primary" data-action="report-open-file">打开文件</button>
+       <button class="btn primary" data-action="report-copy">复制正文</button>
+       <button class="btn" data-action="report-copy" data-format="markdown">复制 Markdown</button>
+      <button class="btn" data-action="report-open-file">打开文件</button>
       <button class="btn" data-action="report-show-folder">在文件夹中显示</button>
       <span class="small-text muted" style="align-self:center">${esc(state.runFile.path)}</span>
     </div>
-    <div class="md-preview">${reportMarkdownHtml(state.runFile.markdown)}</div>`;
+    <div class="md-preview">${reportMarkdownHtml(state.runFile.markdown, run.source_refs)}</div>`;
+  } else if (state.runFileError) {
+    html += `<div class="error-card" role="alert">${esc(state.runFileError)}
+      <button class="btn small" data-action="report-reload-file">重试加载正文</button></div>`;
   } else if (run.status === 'succeeded') {
     html += '<div class="small-text muted">正在加载报告内容…</div>';
   }
   if (Array.isArray(run.source_refs) && run.source_refs.length) {
-    html += `<div class="refs-title">证据来源（${run.source_refs.length}）</div>` + run.source_refs.map((r) => `
-      <div class="ref-item ${state.reportFocusRef === r.ref ? 'focused' : ''}" data-ref-id="${esc(r.ref)}">
+    html += `<div class="refs-title">证据来源（${run.source_refs.length}）</div>` + run.source_refs.map(r => {
+      const id = r.id || r.ref;
+      const message = /^msg:(\d+)$/.exec(id);
+      const memory = /^mem:(\d+):(\d+)$/.exec(id);
+      return `
+      <div tabindex="-1" class="ref-item ${state.reportReturn?.ref === id ? 'focused' : ''}" data-ref-id="${esc(id)}">
         <div class="ref-head">
           <span class="badge blue">${esc(REF_TYPE_ZH[r.type] || r.type)}</span>
           <code>${esc(r.ref)}</code>
           <span class="small-text muted">${esc(r.date || '日期未知')}</span>
         </div>
         ${r.excerpt ? `<div class="ref-excerpt">${esc(r.excerpt)}</div>` : ''}
-      </div>`).join('');
+        ${message ? `<button class="link-btn" data-action="goto-source-message" data-message-id="${message[1]}">查看原消息</button>` : ''}
+        ${memory ? `<button class="link-btn" data-action="open-item-source" data-item-id="${memory[1]}" data-version="${memory[2]}">查看记忆版本</button>` : ''}
+        ${state.reportReturn?.ref === id ? '<button class="link-btn" data-action="report-return">返回正文</button>' : ''}
+      </div>`;
+    }).join('');
   }
+  if (run.status === 'succeeded' && steps) html += `<details class="run-steps">
+    <summary>生成过程</summary><div class="steps">${steps}</div></details>`;
   return html;
 }
 
-function reportMarkdownHtml(md) {
-  let html = mdToHtml(md);
-  html = html.replace(/（来源：([^）]+)）/g, (_m, ids) => {
-    const links = ids.split(/,\s*/).map((sid) =>
-      `<button class="cite-link" data-action="locate-report-source"
-         data-source-id="${esc(sid)}" title="定位到证据卡">${esc(sid)}</button>`).join('、');
+function reportMarkdownHtml(md, sources = []) {
+  const available = new Set((sources || []).map(source => source.id || source.ref));
+  return mdToHtml(md).replace(/（来源：([\w ,:、，-]+)）/g, (_m, ids) => {
+    const links = ids.split(/[,，、]\s*/).map((sourceId) => {
+      const sid = sourceId.trim();
+      return available.has(sid) ? `<button class="cite-link" data-action="locate-report-source"
+         data-source-id="${esc(sid)}" title="定位到证据卡">${esc(sid)}</button>` : esc(sid);
+    }).join('、');
     return `（来源：${links}）`;
   });
-  return html;
 }
 
 // ---------- 模型状态 ----------
 
 function modelCheckHtml() {
-  const check = state.modelCheck;
+  const check = state.modelCheckTarget === currentModelKey() ? state.modelCheck : null;
   if (!check) return '';
   return check.ok
     ? `<div class="card advice-card ok"><h3>✓ 连接正常</h3>
@@ -3094,7 +3605,7 @@ function modelCheckHtml() {
 
 function modelAdviceHtml() {
   const st = state.modelStatus;
-  const check = state.modelCheck;
+  const check = state.modelCheckTarget === currentModelKey() ? state.modelCheck : null;
   let advice = null;
   if (st && !st.configured) advice = ADVICE.config_missing;
   else if (check && !check.ok && check.error) advice = ADVICE[check.error.code] || null;
@@ -3109,7 +3620,7 @@ function renderModel() {
   const st = state.modelStatus;
   const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   const configured = st && st.configured;
-  const check = state.modelCheck;
+  const check = state.modelCheckTarget === currentModelKey() ? state.modelCheck : null;
   const recentText = check
     ? (check.ok ? `最近检查：连接正常（${check.latency_ms != null ? check.latency_ms + ' ms' : '延迟未知'}）` : `最近检查：连接失败（${ERROR_ZH[check.error && check.error.code] || (check.error && check.error.code) || '未知'}）`)
     : '最近检查：尚未检查';
@@ -3383,6 +3894,7 @@ async function saveProvider() {
       ? await api('/api/providers', { method: 'POST', body })
       : await api(`/api/providers/${encodeURIComponent(form.id)}`, { method: 'PUT', body });
     if (res && res.key_enc) delete res.key_enc; // 密文也不进渲染进程持久态
+    state.modelConfigRevision++;
     state.providerForm = null;
     toast('Provider 已保存', 'success');
     await loadProviders();
@@ -3401,6 +3913,7 @@ async function toggleProvider(id) {
       method: 'PUT',
       body: { id: p.id, name: p.name, template: p.template, base_url: p.base_url, enabled: !p.enabled, models: p.models },
     });
+    state.modelConfigRevision++;
     await loadProviders();
     await loadModelStatus().catch(() => {});
     if (state.view === 'settings') renderSettings();
@@ -3411,6 +3924,7 @@ async function deleteProvider(id) {
   if (!confirm(`删除 provider「${id}」？其角色覆盖与当前模型选择（若指向它）将被清除。`)) return;
   try {
     await api(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    state.modelConfigRevision++;
     toast('已删除', 'success');
     await loadProviders();
     await loadModelStatus().catch(() => {});
@@ -3430,6 +3944,7 @@ async function testProvider(id) {
 async function importEnvProviders() {
   try {
     const res = await api('/api/providers/import-env', { method: 'POST' });
+    if (res.imported) state.modelConfigRevision++;
     toast(res.imported ? '已从 .env 导入 provider' : '.env 无可导入配置', res.imported ? 'success' : 'info');
     await loadProviders();
     await loadModelStatus().catch(() => {});
@@ -3526,6 +4041,7 @@ async function selectModel(providerId, modelId) {
 
 function needsOnboarding() {
   if (state.onboardingDismissed) return false;
+  if (state.onboarding) return true;
   if (state.providersError) return false; // 读取失败走重试覆盖层，不误判未配置
   if (!state.providers) return false;
   const any = state.providers.some((p) => p.enabled && p.has_key);
@@ -3533,74 +4049,131 @@ function needsOnboarding() {
   return !(state.modelStatus && state.modelStatus.configured); // env 兜底可用时不阻塞
 }
 
+function currentModelKey() {
+  const a = state.activeModel;
+  return JSON.stringify([a?.provider_id, a?.model_id, state.modelConfigRevision]);
+}
+
+function modelConnectionStatus() {
+  const configured = state.providers?.some(p => p.enabled && p.has_key)
+    || state.modelStatus?.configured || state.modelConfig?.configured;
+  if (state.onboarding?.busy || state.modelChecking) return { label: '连接测试中', tone: 'warn' };
+  if (state.onboarding?.connectionFailed) return { label: '连接失败', tone: 'error' };
+  if (configured && state.modelCheck && state.modelCheckTarget === currentModelKey()) {
+    return state.modelCheck.ok ? { label: '已连接', tone: 'ok' } : { label: '连接失败', tone: 'error' };
+  }
+  return configured ? { label: '尚未验证', tone: 'neutral' } : { label: '未配置', tone: 'neutral' };
+}
+
+function onboardingDefaults(template = Object.hasOwn(state.templates, 'deepseek') ? 'deepseek' : '') {
+  const tpl = state.templates[template];
+  const saved = state.providers?.find(p => p.id === (template || 'custom'));
+  return {
+    template, base_url: saved?.base_url || tpl?.base_url || '',
+    model_id: saved?.models?.[0]?.id || tpl?.models?.[0] || '',
+    keySaved: Boolean(saved?.has_key), busy: false, error: '',
+  };
+}
+
 function onboardingHtml() {
-  if (state.providersError) {
+  if (state.providersError && !state.onboarding) {
     return `<div class="onboard-card">
       <h3>读取模型配置失败</h3>
       <p class="muted">${esc(state.providersError)}</p>
       <button class="btn primary" data-action="onboarding-retry">重试</button>
+      <button class="btn" data-action="onboarding-skip">稍后配置</button>
     </div>`;
   }
-  const ob = state.onboarding || { template: 'deepseek', base_url: '', api_key: '', error: '', busy: false };
-  const tpl = (state.templates || {})[ob.template];
+  const ob = state.onboarding || onboardingDefaults();
   return `<div class="onboard-card">
     <div class="onboard-heading"><img src="${MASCOT}" alt=""><div><div class="overline">安妮 ANNIE</div><h3>连接你的模型</h3></div></div>
-    <p class="muted">选择模型服务，保存后将自动测试连接。密钥由本机后端加密保存。你也可以先进入工作区，稍后在设置中配置。</p>
-    ${ob.error ? `<div class="error-card" style="margin:8px 0"><div class="err-detail">${esc(ob.error)}</div></div>` : ''}
-    <div class="config-form">
-      <label class="field"><span>模板</span>
-        <select data-change="onboard-template">
+     <p class="muted">选择服务商并测试模型连接。你也可以先添加项目，在设置中连接模型。</p>
+     ${ob.error ? `<div class="error-card" role="alert"><div class="err-detail">${esc(ob.error)}</div></div>` : ''}
+     <fieldset class="config-form onboard-fields" ${ob.busy ? 'disabled' : ''}>
+       <label class="field"><span>服务商</span>
+         <select id="ob-template" data-change="onboard-template">
           ${Object.entries(state.templates || {}).map(([k, t]) => `<option value="${esc(k)}" ${ob.template === k ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
           <option value="" ${!ob.template ? 'selected' : ''}>自定义</option>
         </select></label>
-      <label class="field"><span>Base URL</span><input type="text" id="ob-url" value="${esc(ob.base_url || (tpl ? tpl.base_url : ''))}"></label>
-      <label class="field"><span>API Key</span><input type="password" id="ob-key" autocomplete="off" value="${esc(ob.api_key || '')}"></label>
-    </div>
+       <label class="field"><span>服务地址（Base URL）</span><input type="url" id="ob-url" placeholder="https://服务商地址/v1" value="${esc(ob.base_url)}"></label>
+       <label class="field"><span>模型 ID</span><input type="text" id="ob-model" placeholder="填写服务商提供的模型 ID" value="${esc(ob.model_id)}"></label>
+       <label class="field"><span>API Key</span><input type="password" id="ob-key" autocomplete="off"${ob.keySaved ? ' placeholder="留空继续使用已保存的密钥"' : ''}></label>
+     </fieldset>
     <div class="config-actions">
-      <button class="btn primary" data-action="onboarding-save" ${ob.busy ? 'disabled' : ''}>${ob.busy ? '保存并测试中…' : '保存并进入工作区'}</button>
-      <button class="btn" data-action="onboarding-skip">稍后配置</button>
+       <button class="btn primary" data-action="onboarding-save" ${ob.busy ? 'disabled' : ''}>${ob.busy ? '正在测试连接…' : '保存并测试连接'}</button>
+       <button class="btn" data-action="onboarding-skip" ${ob.busy ? 'disabled' : ''}>稍后配置</button>
     </div>
   </div>`;
 }
 
 async function onboardingSave() {
-  const url = (document.getElementById('ob-url') || {}).value || '';
-  const key = (document.getElementById('ob-key') || {}).value || '';
-  const ob = state.onboarding || { template: 'deepseek' };
-  ob.base_url = url.trim();
-  ob.api_key = key.trim();
-  ob.error = '';
-  if (!ob.base_url || !ob.api_key) { ob.error = 'Base URL 与 API Key 必填'; state.onboarding = ob; renderChat(); return; }
-  const tpl = (state.templates || {})[ob.template];
-  const models = (tpl ? tpl.models : ['default-model']).map((id) => ({ id, name: null, context_window: null }));
-  ob.busy = true;
+  const template = document.getElementById('ob-template').value;
+  const ob = state.onboarding || onboardingDefaults(template);
+  if (ob.busy) return;
   state.onboarding = ob;
+  ob.base_url = document.getElementById('ob-url').value.trim();
+  ob.model_id = document.getElementById('ob-model').value.trim();
+  const key = document.getElementById('ob-key').value.trim();
+  const tpl = state.templates[template];
+  const pid = template || 'custom';
+  const modelIds = [...new Set([ob.model_id, ...(tpl?.models || [])])];
+  const models = modelIds.map(id => ({ id, name: null, context_window: null }));
+  const body = { id: pid, name: tpl?.name || '自定义', template: template || null,
+    base_url: ob.base_url, api_key: key, enabled: true, models };
+  const errors = validateProviderForm(body, ob.keySaved);
+  ob.connectionFailed = false;
+  ob.error = errors[0] || '';
+  if (ob.error) { renderChat(); return; }
+  ob.busy = true;
   renderChat();
+  renderSidebar();
+  let saved = false;
   try {
-    const pid = ob.template || 'custom';
-    const body = { id: pid, name: tpl ? tpl.name : '自定义', template: ob.template || null, base_url: ob.base_url, api_key: ob.api_key, enabled: true, models };
-    const exists = (state.providers || []).some((p) => p.id === pid);
+    const exists = ob.keySaved || state.providers?.some(p => p.id === pid);
     if (exists) await api(`/api/providers/${encodeURIComponent(pid)}`, { method: 'PUT', body });
     else await api('/api/providers', { method: 'POST', body });
+    saved = true;
+    ob.keySaved = true;
+    state.modelConfigRevision++;
     await loadProviders();
-    const test = await api(`/api/providers/${encodeURIComponent(pid)}/test`, { method: 'POST', body: {} });
-    if (!test.ok) {
-      ob.error = `连接测试失败：${ERROR_ZH[test.error && test.error.code] || (test.error && test.error.message) || '未知'}。可修改后重试或稍后配置。`;
-      ob.busy = false;
-      state.onboarding = ob;
-      renderChat();
+    const target = currentModelKey();
+    const test = await api(`/api/providers/${encodeURIComponent(pid)}/test`, {
+      method: 'POST', body: { model_id: ob.model_id },
+    });
+    if (target !== currentModelKey() || state.onboarding !== ob) {
+      ob.error = '模型配置已变化，请重新测试。';
       return;
     }
+    if (!test.ok) {
+      ob.error = `连接测试失败：${ERROR_ZH[test.error && test.error.code] || (test.error && test.error.message) || '未知'}。可修改后重试或稍后配置。`;
+      ob.connectionFailed = true;
+      if (state.activeModel?.provider_id === pid && state.activeModel?.model_id === ob.model_id) {
+        state.modelCheck = test;
+        state.modelCheckTarget = target;
+      }
+      return;
+    }
+    const result = await api('/api/models/active', {
+      method: 'PUT', body: { provider_id: pid, model_id: ob.model_id },
+    });
+    state.activeModel = result.active;
+    state.modelCheck = test;
+    state.modelCheckTarget = currentModelKey();
     state.onboarding = null;
     state.onboardingDismissed = true;
     toast('模型服务已就绪', 'success');
     await loadModelStatus().catch(() => {});
-    renderChat();
   } catch (err) {
-    ob.error = (err.payload && err.payload.message) || err.message || '保存失败';
+    ob.error = errorText(err);
+    ob.connectionFailed = saved;
+  } finally {
     ob.busy = false;
-    state.onboarding = ob;
-    renderChat();
+    renderSidebar();
+    if (state.view === 'chat') {
+      renderChat();
+      const keyInput = document.getElementById('ob-key');
+      if (!saved && keyInput) keyInput.value = key;
+    }
   }
 }
 
@@ -3876,6 +4449,8 @@ async function doDeleteProject() {
     const wasCurrent = state.projectId === pid;
     if (wasCurrent) {
       closeThreadStream();
+      clearRunSelection();
+      state.runs = [];
       state.threadId = null;
       threadSelection = { id: null };
       state.messages = []; state.events = []; state.turns = [];
@@ -3922,15 +4497,18 @@ function applyGraphTransform() {
 document.addEventListener('mousedown', (e) => {
   if (!e.target.closest('#graph-canvas')) return;
   if (e.target.closest('.graph-node, .graph-edge')) return;
-  graphDrag = { x: e.clientX, y: e.clientY, vx: state.graphView.x, vy: state.graphView.y };
+  if (e.button !== 0 || e.target.closest('button')) return;
   const svg = document.querySelector('#graph-canvas svg');
-  if (svg) svg.style.cursor = 'grabbing';
+  if (!svg) return;
+  const scale = svg.getScreenCTM()?.a || 1;
+  graphDrag = { x: e.clientX, y: e.clientY, vx: state.graphView.x, vy: state.graphView.y, scale };
+  svg.style.cursor = 'grabbing';
 });
 document.addEventListener('mousemove', (e) => {
   if (!graphDrag) return;
   state.graphView = { ...state.graphView,
-                      x: graphDrag.vx + (e.clientX - graphDrag.x),
-                      y: graphDrag.vy + (e.clientY - graphDrag.y) };
+                      x: graphDrag.vx + (e.clientX - graphDrag.x) / graphDrag.scale,
+                      y: graphDrag.vy + (e.clientY - graphDrag.y) / graphDrag.scale };
   applyGraphTransform();
 });
 document.addEventListener('mouseup', () => {
@@ -3949,12 +4527,9 @@ document.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 document.addEventListener('keydown', (e) => {
-  if (document.getElementById('workspace-search').open) return;
-  if (!state.graphFocus || state.view !== 'memory' || state.memView !== 'graph') return;
-  if (e.target.matches('input, textarea, select, [contenteditable]')) return;
-  if (e.key === 'Enter' || e.key === ' ') {
-    const el = document.querySelector(`[data-action="graph-node"][data-node-id="${CSS.escape(state.graphFocus)}"]`);
-    if (el) { e.preventDefault(); renderMemory(); }
+  if (e.target.matches('.graph-node') && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault();
+    actions['graph-node'](e.target);
   }
 });
 
@@ -4077,11 +4652,13 @@ function showGlobalModelPicker(anchor) {
 /* ---------- 设置页（分区） ---------- */
 
 function renderSettings() {
+  const prior = document.querySelector('#view-settings .settings-body');
+  const section = state.settingsSection || 'appearance';
+  const scrollTop = prior?.dataset.section === section ? prior.scrollTop : 0;
   const root = document.getElementById('view-settings');
   if (!root) return;
   const s = state.settings || {};
   const p = state.prefs;
-  const section = state.settingsSection || 'appearance';
   const nav = [
     ['appearance', '外观'], ['chat', '聊天操作'], ['persona', '回复个性化'],
     ['memory', '记忆'], ['model', '模型与服务'], ['usage', '用量与费用'],
@@ -4109,6 +4686,9 @@ function renderSettings() {
       <div class="settings-row"><span>跟随新回复</span><button class="btn small" data-action="toggle-pref" data-key="followNew">${on(p.followNew)}</button></div>
       <div class="settings-row"><span>启动恢复上次会话</span><button class="btn small" data-action="toggle-pref" data-key="restoreLast">${on(p.restoreLast)}</button></div>
       <div class="settings-row"><span>显示用量</span><button class="btn small" data-action="toggle-pref" data-key="showUsage">${on(p.showUsage)}</button></div>
+      <div class="settings-row"><span>项目提醒</span><button class="btn small" data-action="toggle-pref" data-key="projectReminders"
+        aria-pressed="${Boolean(p.projectReminders)}">${on(p.projectReminders)}</button>
+        <span class="small-text muted">应用运行时提醒当前项目的到期和阻塞任务</span></div>
     </div>`;
   } else if (section === 'persona') {
     const tones = [['natural', '自然'], ['relaxed', '轻松'], ['professional', '专业']];
@@ -4229,15 +4809,31 @@ function renderSettings() {
   }
   root.innerHTML = `<div class="page-head"><h2>设置</h2><span class="spacer"></span></div>
     <div class="settings-layout"><div class="settings-nav">${nav}</div>
-    <div class="settings-body">${body}</div></div>`;
+    <div class="settings-body" data-section="${esc(section)}" tabindex="0" aria-label="设置内容">${body}</div></div>`;
+  root.querySelector('.settings-body').scrollTop = scrollTop;
 }
 
 
 const POPOVER_ACTIONS = new Set(['chat-overflow', 'plus-menu', 'popup-menu']);
 
 const actions = {
+  'project-brief': async () => {
+    const pid = state.projectId;
+    if (!pid) return;
+    try {
+      if (!state.memories) await loadMemories();
+      if (pid === state.projectId) openProjectBrief();
+    } catch (err) { handleApiError(err); }
+  },
+  'brief-review': () => { closeAllModals(); openReviewQueue(); },
+  'snooze-project-reminder': () => snoozeProjectReminder(),
   'nav': (el) => { switchView(el.dataset.view); if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); } },
-  'modal-close': () => closeAllModals(),
+  'open-model-settings': () => {
+    state.settingsSection = 'model';
+    switchView('settings');
+    if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); }
+  },
+  'modal-close': () => document.getElementById('mem-add') ? closeMemoryEditor() : closeAllModals(),
   'modal-back': () => popModal(),
   'add-project': () => openAddProject(),
   'choose-dir': () => chooseDirectory(),
@@ -4255,7 +4851,24 @@ const actions = {
     { label: '生成周报', action: 'nav', view: 'report', icon: icon('doc', 14) },
     { label: '模型状态', action: 'nav', view: 'model', icon: icon('target', 14) },
   ]),
+  'choose-composer-files': () => document.getElementById('composer-file-picker')?.click(),
+  'remove-composer-file': (el) => {
+    const key = draftKey();
+    const next = (composerFiles.get(key) || []).filter((file, index) => index !== Number(el.dataset.index));
+    if (next.length) composerFiles.set(key, next);
+    else composerFiles.delete(key);
+    state.composerFocused = true;
+    renderChat();
+  },
+  'toggle-turn-memory': () => {
+    state.skipTurnMemory = !state.skipTurnMemory;
+    state.composerFocused = true;
+    renderChat();
+  },
   'plus-menu': (el) => showPopover(el, [
+    { label: '添加文本附件', action: 'choose-composer-files', icon: icon('doc', 14) },
+    { label: state.skipTurnMemory ? '恢复本轮记忆写入' : '本轮不写入长期记忆',
+      action: 'toggle-turn-memory', icon: icon('db', 14) },
     { label: '打开项目记忆', action: 'nav', view: 'memory', icon: icon('db', 14) },
     { label: '生成周报', action: 'nav', view: 'report', icon: icon('doc', 14) },
     { label: '添加项目', action: 'add-project', icon: icon('addproj', 14) },
@@ -4322,6 +4935,29 @@ const actions = {
   },
   'locate-event': (el) => locateEvent(Number(el.dataset.eventId)),
   'ws-search-toggle': () => openWorkspaceSearch(currentProject()),
+  'regenerate-message': (el) => {
+    const original = state.messages.find(m => m.id === Number(el.dataset.messageId) && m.role === 'user');
+    if (original) sendChat(original.content, { skipMemory:true });
+  },
+  'revise-message': (el) => {
+    const original = state.messages.find(m => m.id === Number(el.dataset.messageId) && m.role === 'user');
+    if (!original) return;
+    state.composerDraft = [state.composerDraft, original.content].filter(Boolean).join('\n\n');
+    const event = state.events.find(e => e.source_message_id === original.id);
+    if (event?.skip_memory) state.skipTurnMemory = true;
+    saveDraft(state.composerDraft);
+    state.composerFocused = true;
+    renderChat();
+  },
+  'quote-message': (el) => {
+    const message = state.messages.find(m => m.id === Number(el.dataset.messageId));
+    if (!message) return;
+    const quoted = message.content.split('\n').map(line => '> ' + line).join('\n');
+    state.composerDraft = [state.composerDraft, quoted].filter(Boolean).join('\n\n') + '\n\n';
+    saveDraft(state.composerDraft);
+    state.composerFocused = true;
+    renderChat();
+  },
   'quick-prompt': (el) => {
     const input = document.getElementById('composer-input');
     if (!input) return;
@@ -4382,16 +5018,30 @@ const actions = {
   'delete-thread': (el) => confirmDeleteThread(Number(el.dataset.id)),
   'delete-thread-confirm': () => doDeleteThread(),
   'locate-report-source': (el) => {
-    state.reportFocusRef = el.dataset.sourceId;
+    const ref = el.dataset.sourceId;
+    if (!state.runDetail?.source_refs?.some(item => (item.id || item.ref) === ref)) return;
+    const links = Array.from(document.querySelectorAll('#view-report .cite-link'));
+    state.reportReturn = { runId: state.selectedRunId, ref, index: links.indexOf(el),
+      scroll: document.querySelector('#view-report .page-scroll').scrollTop };
+    state.reportFocusRef = ref;
     renderReport();
   },
+  'report-return': () => {
+    const target = state.reportReturn;
+    if (!target || target.runId !== state.selectedRunId) return;
+    state.reportReturn = null;
+    renderReport();
+    document.querySelector('#view-report .page-scroll').scrollTop = target.scroll;
+    document.querySelectorAll('#view-report .cite-link')[target.index]?.focus({ preventScroll: true });
+  },
+  'undo-memory-receipt': (el) => undoMemoryReceipt(el),
   'receipt-open': (el) => openReceipt(Number(el.dataset.turnId), Number(el.dataset.index)),
   'stop-generation': () => stopGeneration(),
   'nav-settings': () => switchView('settings'),
   'send-message': () => {
     const input = document.getElementById('composer-input');
     const content = input ? input.value : state.composerDraft;
-    sendChat(content);
+    sendChat(content, {useAttachments:true});
   },
   'retry-chat': (el) => retryChatEvent(Number(el.dataset.eventId)),
   'retry-pending-send': (el) => retryPendingSend(el.dataset.requestId),
@@ -4417,33 +5067,54 @@ const actions = {
   'mem-archive': (el) => archiveMemory(Number(el.dataset.itemId)),
   'mem-refresh': () => {
     if (state.view === 'memory' && state.memView === 'graph') loadMemoryGraph();
+    else if (state.memView === 'review') loadReview();
+    else if (state.memView === 'profile') loadProfile();
     else loadMemories().catch(handleApiError);
   },
+  'open-project-tasks': (el) => openProjectTasks(el.dataset.filter || 'all'),
+  'task-filter': (el) => {
+    state.taskFilter = el.dataset.filter;
+    renderMemory();
+    document.querySelector(`.task-filters [data-filter="${state.taskFilter}"]`)?.focus();
+  },
+  'task-change': (el) => changeTaskStatus(Number(el.dataset.id)),
   'mem-view': (el) => {
     state.memView = el.dataset.view;
+    state.memViewByProject[state.projectId] = state.memView;
+    try { localStorage.setItem('annie.memoryViews', JSON.stringify(state.memViewByProject)); }
+    catch (_) { /* 仍可使用本次会话的选择 */ }
+    state.reviewTarget = null;
+    if (state.memView === 'review') state.reviewScope = state.projectId ? 'project' : 'personal';
+    renderMemory();
+    document.querySelector(`.memory-nav [data-view="${state.memView}"]`)?.focus();
     if (state.memView === 'graph') loadMemoryGraph();
-    else renderMemory();
+    if (state.memView === 'review' || state.memView === 'list') loadReview();
+    if (state.memView === 'profile') loadProfile();
   },
   'mem-scope': (el) => {
     state.memScope = el.dataset.scope;
     state.graphFocus = null;
+    state.graph = null;
+    state.graphKind = '';
     loadMemoryGraph();
   },
   'graph-kind': (el) => { state.graphKind = el.dataset.kind; loadMemoryGraph(); },
   'graph-status': (el) => { state.graphStatus = el.dataset.status; loadMemoryGraph(); },
   'graph-refresh': () => loadMemoryGraph(),
-  'graph-fit': () => { state.graphView = { x: 0, y: 0, k: 1 }; renderMemory(); },
+  'graph-fit': () => { state.graphView = { x: 0, y: 0, k: 1 }; applyGraphTransform(); },
   'graph-zoom': (el) => {
     const k = Math.max(0.4, Math.min(2.4,
       state.graphView.k + Number(el.dataset.delta)));
     state.graphView = { ...state.graphView, k };
-    renderMemory();
+    applyGraphTransform();
   },
   'graph-node': (el) => {
     state.graphFocus = el.dataset.nodeId;
     renderMemory();
+    document.querySelector(`.graph-node[data-node-id="${CSS.escape(state.graphFocus)}"]`)?.focus({ preventScroll: true });
   },
-  'graph-clear-focus': () => { state.graphFocus = null; renderMemory(); },
+  'graph-expand-focus': () => loadMemoryGraph(),
+  'graph-clear-focus': () => { state.graphFocus = null; loadMemoryGraph(); },
   'graph-edge': (el) => {
     const edge = (state.graph?.edges || []).find((e) => e.id === el.dataset.edgeId);
     if (!edge) return;
@@ -4463,6 +5134,10 @@ const actions = {
     const type = el.dataset.type;
     state.memScope = el.dataset.scope === 'personal' ? 'personal' : 'project';
     state.memView = 'graph';
+    state.graph = null;
+    state.graphQuery = '';
+    state.graphKind = '';
+    state.graphStatus = 'active';
     state.graphFocus = `${type}:${el.dataset.id}`;
     switchView('memory');
   },
@@ -4471,21 +5146,35 @@ const actions = {
     if (state.memFilter === 'archived' && !state.memoriesArchived) loadArchivedMemories();
     else renderMemory();
   },
-  'mem-add-focus': () => {
-    const el = document.getElementById('mem-add');
-    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  },
-  'mem-add-scope': (el) => { state.memAdd = { ...state.memAdd, scope: el.dataset.scope }; renderMemory(); },
-  'mem-add-kind': (el) => { state.memAdd = { ...state.memAdd, kind: el.dataset.kind }; renderMemory(); },
-  'mem-add-dimension': (el) => { state.memAdd = { ...state.memAdd, dimension: el.dataset.dimension }; renderMemory(); },
+  'mem-add-focus': (el) => openMemoryEditor(el),
+  'mem-add-cancel': () => closeMemoryEditor(),
+  'mem-add-discard': () => closeMemoryEditor(true),
+  'mem-add-scope': (el) => { state.memAdd.scope = el.dataset.scope; renderMemoryEditor(); },
+  'mem-add-kind': (el) => { state.memAdd.kind = el.dataset.kind; renderMemoryEditor(); },
+  'mem-add-dimension': (el) => { state.memAdd.dimension = el.dataset.dimension; renderMemoryEditor(); },
   'mem-add-submit': () => submitAddMemory(),
+  'mem-add-check': () => checkMemoryAdd(),
   'goto-source-message': (el) => gotoSourceMessage(Number(el.dataset.messageId)),
   'report-generate': () => generateReport(),
+  'report-preview': () => previewReportSources(),
+  'report-preset': (el) => {
+    [state.reportStart, state.reportEnd] = reportRange(el.dataset.range);
+    state.reportPreview = null;
+    renderReport();
+    document.querySelector(`[data-action="report-preset"][data-range="${el.dataset.range}"]`)?.focus();
+  },
+  'report-copy': async (el) => {
+    const content = el.dataset.format === 'markdown' ? state.runFile?.markdown :
+      document.querySelector('#view-report .md-preview')?.innerText;
+    if (content && await copyText(content)) toast('已复制周报', 'success');
+    else toast('无法复制周报', 'error');
+  },
   'report-select-run': (el) => selectRun(Number(el.dataset.id)).catch(handleApiError),
   'report-retry': (el) => retryRun(Number(el.dataset.runId)),
   'report-open-file': () => openReportFile(),
   'report-show-folder': () => showReportInFolder(),
   'report-refresh': () => loadRuns().catch(handleApiError),
+  'report-reload-file': () => { if (runSelection) loadRunFile(runSelection); },
   'run-more': (el) => showPopover(el, [
     { label: '重命名运行', action: 'run-rename', data: { id: el.dataset.runId }, icon: icon('doc', 14) },
     { label: '编辑报告正文', action: 'run-edit', data: { id: el.dataset.runId }, icon: '✎' },
@@ -4499,17 +5188,9 @@ const actions = {
   'run-delete-confirm': () => doDeleteRun(),
   'model-check': () => runModelCheck(),
   'model-refresh': () => { loadModelStatus().catch(handleApiError); loadProviders(); },
-  'mem-tab': (el) => {
-    state.memTab = el.dataset.tab;
-    renderMemory();
-    if (state.memTab === 'review') loadReview();
-    if (state.memTab === 'profile') loadProfile();
-  },
-  'mem-review-all': () => {
-    state.memTab = 'review';
-    loadReview();
-    renderMemory();
-  },
+  'mem-review-all': () => openReviewQueue(),
+  'review-scope': (el) => openReviewQueue(el.dataset.scope),
+  'review-show-all': () => openReviewQueue(state.reviewScope),
   'review-approve': (el) => decideReview(Number(el.dataset.id), 'approve'),
   'review-reject': (el) => decideReview(Number(el.dataset.id), 'reject'),
   'review-edit': (el) => openReviewEdit(Number(el.dataset.id)),
@@ -4625,16 +5306,22 @@ document.addEventListener('click', (e) => {
 });
 
 document.getElementById('modal-root').addEventListener('click', (e) => {
-  if (e.target.id === 'modal-root') closeAllModals();
+  if (e.target.id === 'modal-root') actions['modal-close']();
 });
 
 document.addEventListener('change', (e) => {
   const el = e.target;
   const kind = el.dataset && el.dataset.change;
-  if (kind === 'report-start') {
-    state.reportStart = el.value; state.generateRequestId = null;
-  } else if (kind === 'report-end') {
-    state.reportEnd = el.value; state.generateRequestId = null;
+  if (el.id === 'composer-file-picker') {
+    const files = Array.from(el.files || []);
+    el.value = '';
+    addComposerFiles(files);
+  } else if (kind === 'report-start' || kind === 'report-end') {
+    state[kind === 'report-start' ? 'reportStart' : 'reportEnd'] = el.value;
+    state.reportPreview = null;
+    el.closest('.report-controls').querySelector('.report-preview-counts')?.remove();
+    const previewButton = el.closest('.report-controls').querySelector('[data-action="report-preview"]');
+    if (previewButton) previewButton.disabled = false;
   } else if (kind === 'settings-review_mode') {
     saveSettings({ review_mode: el.value });
   } else if (kind === 'settings-extraction_mode') {
@@ -4645,6 +5332,7 @@ document.addEventListener('change', (e) => {
       api('/api/models/active', { method: 'PUT', body: { provider_id: pid, model_id: mid } })
         .then((res) => {
           state.activeModel = res.active || { provider_id: pid, model_id: mid };
+          state.modelConfigRevision++;
           toast('默认回复模型已切换', 'success');
           loadModelStatus().catch(() => {});
           renderSettings();
@@ -4675,11 +5363,8 @@ document.addEventListener('change', (e) => {
     }
     renderConfig();
   } else if (kind === 'onboard-template') {
-    const ob = state.onboarding || {};
-    ob.template = el.value;
-    const t = (state.templates || {})[el.value];
-    ob.base_url = t ? t.base_url : '';
-    state.onboarding = ob;
+    document.getElementById('ob-key').value = '';
+    state.onboarding = onboardingDefaults(el.value);
     renderChat();
   } else if (kind === 'usage-from') {
     state.usage.from = el.value; loadUsage();
@@ -4689,7 +5374,15 @@ document.addEventListener('change', (e) => {
 });
 
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'composer-input') {
+  if (e.target.matches('#mem-add input, #mem-add select')) {
+    const key = memoryDraftKey();
+    const draft = memoryDrafts.get(key) || {};
+    draft[e.target.id] = e.target.value;
+    memoryDrafts.set(key, draft);
+  } else if (e.target.id === 'ob-url' || e.target.id === 'ob-model') {
+    const ob = state.onboarding ||= onboardingDefaults();
+    ob[e.target.id === 'ob-url' ? 'base_url' : 'model_id'] = e.target.value;
+  } else if (e.target.id === 'composer-input') {
     state.composerDraft = e.target.value;
     saveDraft(e.target.value);
     autosizeComposer(e.target);
@@ -4701,17 +5394,43 @@ document.addEventListener('input', (e) => {
     const el = document.getElementById('mem-query');
     if (el) { el.focus(); el.setSelectionRange(pos, pos); }
   } else if (e.target.id === 'graph-query') {
-    state.graphQuery = e.target.value;
-    const pos = e.target.selectionStart;
-    clearTimeout(graphSearchTimer);
-    graphSearchTimer = setTimeout(() => {
-      loadMemoryGraph();
-      const el = document.getElementById('graph-query');
-      if (el) { el.focus(); el.setSelectionRange(pos, pos); }
-    }, 300);
+    if (!e.isComposing) queueGraphSearch(e.target);
   } else if (e.target.dataset && e.target.dataset.modelField) {
     readProviderForm(); // 同步模型行输入到表单状态（不重渲染，保持焦点）
   }
+});
+
+function queueGraphSearch(input) {
+  state.graphQuery = input.value;
+  state.graphFocus = null;
+  graphRequest++;
+  clearTimeout(graphSearchTimer);
+  graphSearchTimer = setTimeout(() => {
+    if (input.isConnected && state.view === 'memory' && state.memView === 'graph') loadMemoryGraph();
+  }, 260);
+}
+
+document.addEventListener('dragover', e => {
+  if (e.dataTransfer?.types.includes('Files')) {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = e.target.closest('.composer') ? 'copy' : 'none';
+  }
+});
+
+document.addEventListener('drop', e => {
+  if (!e.dataTransfer?.types.includes('Files')) return;
+  e.preventDefault();
+  if (e.target.closest('.composer')) addComposerFiles(e.dataTransfer.files);
+});
+
+document.addEventListener('compositionstart', e => {
+  if (e.target.id === 'graph-query') {
+    clearTimeout(graphSearchTimer);
+    graphRequest++;
+  }
+});
+document.addEventListener('compositionend', e => {
+  if (e.target.id === 'graph-query') queueGraphSearch(e.target);
 });
 
 document.addEventListener('focusin', (e) => {
@@ -4723,6 +5442,23 @@ document.addEventListener('focusout', (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (document.getElementById('workspace-search').open) return;
+  if (modalStack.length && e.key === 'Escape') {
+    if (modalStack.length > 1) popModal();
+    else actions['modal-close']();
+    e.preventDefault();
+    return;
+  }
+  if (modalStack.length && e.key === 'Tab') {
+    const controls = [...document.querySelectorAll('#modal-root :is(button, input, select, textarea, a[href]):not([disabled])')]
+      .filter(el => el.getClientRects().length);
+    const first = controls[0], last = controls.at(-1);
+    if (first && (!controls.includes(document.activeElement) ||
+        (e.shiftKey ? document.activeElement === first : document.activeElement === last))) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !e.isComposing && !modalStack.length) {
     e.preventDefault();
     closePopover();
@@ -4734,7 +5470,7 @@ document.addEventListener('keydown', (e) => {
     const ctrl = state.settings.send_key === 'ctrl_enter';
     if (ctrl && !(e.ctrlKey || e.metaKey)) return; // Ctrl+Enter 模式：Enter 换行
     e.preventDefault();
-    if (!state.sending && !state.activeTurn) sendChat(e.target.value);
+    if (!state.sending && !state.activeTurn) sendChat(e.target.value, {useAttachments:true});
     return;
   }
   if ((e.target.classList && e.target.classList.contains('tree-session')) && (e.key === 'Enter' || e.key === ' ')) {
@@ -4763,15 +5499,26 @@ document.addEventListener('keydown', (e) => {
 
 // 消息区滚动：上翻保留阅读位置，回底部恢复跟随
 document.addEventListener('scroll', (e) => {
-  if (e.target.id === 'messages') {
+  if (e.target.id === 'messages' && e.target.isConnected && e.target.dataset.thread === String(state.threadId)) {
     const box = e.target;
     const follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 48;
     state.followBottom = follow;
+    if (state.threadId && threadSelection.loaded) {
+      try {
+        const key = `annie.readPosition.${state.threadId}`;
+        if (follow) localStorage.removeItem(key);
+        else localStorage.setItem(key, String(box.scrollTop));
+      } catch (_) { /* 存储不可用 */ }
+    }
     const jump = document.getElementById('new-msg-jump');
     if (jump) jump.classList.toggle('hidden', follow);
   } else if (e.target.id === 'trace-list') {
     state.traceScrollTop = e.target.scrollTop;
   }
+}, true);
+
+document.addEventListener('toggle', e => {
+  if (e.target.matches('.chat-progress') && e.target.isConnected) threadSelection.progressOpen = e.target.open;
 }, true);
 
 let resizeTimer = null;
@@ -4846,6 +5593,9 @@ async function init() {
   }
   try {
     await loadProjects();
+    try { state.memViewByProject = JSON.parse(localStorage.getItem('annie.memoryViews') || '{}') || {}; }
+    catch (_) { state.memViewByProject = {}; }
+    state.memView = rememberedMemoryView(state.projectId);
     loadDraft();
     if (state.projectId) await loadThreads({ restore: state.prefs.restoreLast !== false });
   } catch (err) {
@@ -4863,3 +5613,4 @@ async function init() {
 }
 
 init();
+window.setInterval(updateProjectReminder, 60000);

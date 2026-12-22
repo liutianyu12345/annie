@@ -136,6 +136,53 @@ def test_manual_review_mode_routes_all(env):
     run(c.aclose())
 
 
+def test_review_scope_and_processed_detail(env):
+    app, _, _, tmp = env
+    c, first, _ = setup(env)
+    other_root = tmp / "other"
+    other_root.mkdir()
+    second = run(c.post("/api/projects", json={"name": "其他", "root_path": str(other_root)})).json()
+    payload = {"type": "project", "kind": "task", "scope": "project", "value": {"title": "任务"}}
+    first_id = review.enqueue(app.state.conn, None, first["id"], payload, [], "人工审核")
+    other_id = review.enqueue(app.state.conn, None, second["id"], payload, [], "人工审核")
+    personal_id = review.enqueue(app.state.conn, None, second["id"], {
+        "type": "profile", "scope": "personal", "dimension": "goal", "text": "我的目标",
+    }, [], "人工审核")
+    scope = {"scope": "project", "project_id": first["id"]}
+    listing = run(c.get("/api/review", params=scope)).json()
+    assert listing["pending"] == 1 and [item["id"] for item in listing["items"]] == [first_id]
+    assert run(c.get("/api/review", params={"scope": "personal"})).json()["items"][0]["id"] == personal_id
+    assert run(c.get(f"/api/review/{other_id}", params=scope)).status_code == 404
+    assert run(c.post(f"/api/review/{other_id}/decide", params=scope, json={"action": "approve"})).status_code == 404
+    endpoint = f"/api/review/{first_id}/decide"
+    body = {"action": "edit", "edits": {"scope": "personal", "value": {"title": "更新任务"}}}
+    assert run(c.post(endpoint, params=scope, json=body)).json()["status"] == "edited"
+    assert run(c.get(f"/api/review/{first_id}", params=scope)).json()["status"] == "edited"
+    assert run(c.post(endpoint, params=scope, json=body)).status_code == 409
+    assert run(c.get("/api/review", params=scope)).json()["pending"] == 0
+    run(c.aclose())
+
+
+def test_skip_turn_memory_also_skips_historical_analysis(env):
+    from backend.analysis import _target_messages
+
+    app, _, p_root, _ = env
+    c, project, thread = setup(env)
+    endpoint = f"/api/threads/{thread['id']}/messages"
+    payload = {"request_id": rid(), "content": "仅本轮问答", "skip_memory": True}
+    result = run(c.post(endpoint, json=payload))
+    assert result.status_code == 200, result.json()
+    ev = result.json()["event"]
+    assert ev["skip_memory"] and ev["status"] == "noop"
+    assert run(c.post(endpoint, json=payload)).json()["replayed"]
+    assert run(c.post(endpoint, json={**payload, "skip_memory": False})).status_code == 409
+    assert run(c.post(f"/api/events/{ev['id']}/retry-extraction")).status_code == 409
+    assert not _target_messages(app.state.conn, "all", None)
+    assert not _target_messages(app.state.conn, "project", project["id"])
+    assert run(c.get(endpoint)).json()["messages"][0]["content"] == "仅本轮问答"
+    run(c.aclose())
+
+
 def test_profile_patch_conflict_and_archive(env):
     app, fake, root, tmp = env
     c, p, t = setup(env)

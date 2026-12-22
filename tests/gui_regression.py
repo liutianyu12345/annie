@@ -317,18 +317,19 @@ STEPS = [
           """ + CHAT_CONTROLS + """
           const tid = await newChat();
           send('待审演示 ' + Date.now());
-          await waitFor(async () => (await get('/api/review?status=pending')).pending > 0, '待审核产生');
-          switchView('memory');
-          document.querySelector('[data-action="mem-view"][data-view="list"]').click();
-          state.memTab = 'items';
-          await loadReview();
-          renderMemory();
-          await new Promise(r => setTimeout(r, 300));
+          const receipt = await waitFor(() => {
+            const row = document.querySelector('.receipt-chip.review');
+            if (row) row.closest('details').open = true;
+            return row;
+          }, '待审核回执');
+          receipt.click();
+          const approve = await waitFor(() => document.querySelector('.review-section [data-action="review-approve"]'),
+            '直接定位审核项');
           const section = !!document.querySelector('.review-section');
-          const approve = document.querySelector('.review-section [data-action="review-approve"]');
-          const before = (await get('/api/review?status=pending')).pending;
-          if (approve) approve.click();
-          await waitFor(async () => (await get('/api/review?status=pending')).pending === before - 1, '批准生效');
+          const selected = approve.dataset.id;
+          approve.click();
+          await waitFor(() => document.querySelector(`[data-review-id="${selected}"]`)?.textContent.includes('已批准'),
+            '批准生效');
           switchView('chat');
           state.expandedProjectId = state.projectId;
           await loadThreads();
@@ -358,6 +359,7 @@ STEPS = [
           await loadReview(); await loadMemories(); await loadProfile(); renderMemory();
           await new Promise(r => setTimeout(r, 300));
           const filters = document.querySelectorAll('[data-action="mem-filter"]').length;
+          document.querySelector('[data-action="mem-add-focus"]').click();
           const addForm = !!document.getElementById('mem-add');
           const title = '回归任务 ' + Date.now();
           document.getElementById('mem-add-title').value = title;
@@ -430,6 +432,7 @@ STEPS = [
           if (mainProj && state.projectId !== mainProj.id) await selectProject(mainProj.id);
           // 关系图
           switchView('memory');
+          document.querySelector('[data-action="mem-view"][data-view="graph"]').click();
           await waitFor(() => document.querySelectorAll('.graph-node').length > 0, '关系图节点');
           const nodes = document.querySelectorAll('.graph-node').length;
           const taskNode = document.querySelector('.graph-node.task') || document.querySelector('.graph-node');

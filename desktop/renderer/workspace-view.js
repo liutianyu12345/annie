@@ -27,14 +27,16 @@ function renderSidebar() {
         <button class="project-more" data-action="project-more" data-id="${esc(p.id)}" data-popover aria-label="项目操作" title="项目操作">⋯</button>
       </div>${sessions}</div>`;
   }).join('');
-  const configured = state.providers?.some(p => p.enabled && p.has_key) || (state.modelConfig && state.modelConfig.configured) || (state.modelStatus && state.modelStatus.configured);
+  const connection = modelConnectionStatus();
   root.innerHTML = `
     <div class="brand"><img src="${MASCOT}" alt=""><span class="brand-name">安妮 <small>ANNIE</small></span></div>
     <button class="new-thread-btn" data-action="new-thread" ${state.projectId ? '' : 'disabled'}>${icon('plus', 15)} 新会话</button>
     <nav class="side-nav" aria-label="功能导航">
       <button class="side-nav-item" data-action="ws-search-toggle" aria-keyshortcuts="Control+k">${icon('search', 16)} 搜索工作区 <kbd>Ctrl K</kbd></button>
-      <button class="side-nav-item ${state.view === 'memory' ? 'active' : ''}" data-action="nav" data-view="memory" data-nav-view="memory">${icon('db', 15)} 项目记忆${state.reviewPending ? `<span class="badge amber nav-badge">${state.reviewPending}</span>` : ''}</button>
-      <button class="side-nav-item ${state.view === 'report' ? 'active' : ''}" data-action="nav" data-view="report" data-nav-view="report">${icon('doc', 15)} 周报任务</button>
+      ${state.projectId ? `<button class="side-nav-item" data-action="project-brief">${icon('doc', 15)} 今日简报</button>` : ''}
+      <button class="side-nav-item ${state.view === 'memory' ? 'active' : ''}" data-action="nav" data-view="memory" data-nav-view="memory">${icon('db', 15)} 项目记忆</button>
+      ${state.reviewPending ? `<button class="side-nav-item" data-action="mem-review-all">${icon('clock', 15)} 待审核 <span class="badge amber nav-badge">${state.reviewPending}</span></button>` : ''}
+      <button class="side-nav-item ${state.view === 'report' ? 'active' : ''}" data-action="nav" data-view="report" data-nav-view="report">${icon('doc', 15)} 项目周报</button>
       <button class="side-nav-item ${state.view === 'usage' ? 'active' : ''}" data-action="nav" data-view="usage" data-nav-view="usage">${icon('chart', 15)} 用量统计</button>
     </nav>
     <div class="ws-head"><span class="ws-title">工作区</span>
@@ -46,8 +48,8 @@ function renderSidebar() {
       <button class="model-entry ${state.view === 'settings' ? 'active' : ''}" data-action="nav" data-view="settings">
         ${icon('settings', 15)} 设置
       </button>
-      <button class="model-entry ${state.view === 'model' || state.view === 'config' ? 'active' : ''}" data-action="nav" data-view="model" data-nav-view="model">
-        ${icon('target', 14)} 模型状态<span class="m-state">${configured ? '已配置' : '未配置'}</span>
+      <button class="model-entry ${state.view === 'model' || state.view === 'config' ? 'active' : ''}" data-action="open-model-settings">
+        ${icon('target', 14)} 模型状态<span class="m-state" data-tone="${connection.tone}">${connection.label}</span>
       </button>
     </div>`;
   root.querySelector('.ws-tree').scrollTop = scroll;
@@ -64,24 +66,32 @@ function welcomeHtml() {
 
 function startConversationHtml(memories) {
   const items = memories?.items || [];
-  const tasks = items.filter(item => item.kind === 'task' && item.value.status !== 'cancelled');
+  const tasks = projectTasks(memories);
   const done = tasks.filter(t => t.value.status === 'done').length;
   const blocked = tasks.filter(t => t.value.status === 'blocked').length;
   const focusId = items.find(i => i.kind === 'focus')?.value.task_id;
   const focus = tasks.find(t => t.id === focusId);
-  const progress = tasks.length ? `已完成 ${done} / ${tasks.length} 项${blocked ? ` · ${blocked} 项阻塞` : ''}` : '';
+  const recent = items.filter(item => !item.is_archived && ['task','decision'].includes(item.kind))
+    .sort((a, b) => (b.valid_from || 0) - (a.valid_from || 0)).slice(0, 2);
   return `<section class="start-session">
     <div class="orbit"><img src="${MASCOT}" alt="">${icon('star', 15)}${icon('star', 9)}</div>
     <h2>今天想推进什么？</h2>
-    ${tasks.length ? `<button class="project-progress" data-action="nav" data-view="memory">
-      ${focus ? `<span>优先处理 · ${esc(focus.value.title)}</span>` : ''}
-      <progress value="${done}" max="${tasks.length}" aria-label="项目进度"></progress>
-      ${progress} ${icon('chev', 12)}</button>`
+    ${tasks.length ? `<div class="project-progress-row">
+      <button class="project-progress" data-action="open-project-tasks" data-filter="all">
+        ${focus ? `<span>优先处理 · ${esc(focus.value.title)}</span>` : ''}
+        <progress value="${done}" max="${tasks.length}" aria-label="项目进度"></progress>
+        已完成 ${done} / ${tasks.length} 项 ${icon('chev', 12)}
+      </button>
+      ${blocked ? `<button class="chip progress-blocked" data-action="open-project-tasks" data-filter="blocked">${blocked} 项阻塞</button>` : ''}
+      ${state.reviewPending ? `<button class="chip" data-action="mem-review-all">${state.reviewPending} 项待审核</button>` : ''}
+    </div>`
       : '<p>从一条进展开始，安妮会把任务和决定留在项目记忆里。</p>'}
     <div class="start-actions">
       <button data-action="quick-prompt" data-prompt="今天的进展是：">${icon('edit', 19)}<strong>记录进展</strong><span>补充今天完成的工作</span></button>
       <button data-action="quick-prompt" data-prompt="请结合项目记忆，列出当前未完成的任务和阻塞项，建议我下一步优先做什么。">${icon('plan', 19)}<strong>规划下一步</strong><span>梳理待办和阻塞项</span></button>
       <button data-action="nav" data-view="report">${icon('doc', 19)}<strong>整理周报</strong><span>选择日期，查看记录</span></button>
     </div>
+    ${recent.some(item => item.valid_from) ? `<div class="start-recent"><span class="muted">最近更新</span>
+      ${recent.map(item => `<button class="link-btn" data-action="mem-source" data-item-id="${esc(item.id)}">${esc(valueSummary(item.kind, item.value))}</button>`).join('')}</div>` : ''}
   </section>`;
 }

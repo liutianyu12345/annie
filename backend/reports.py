@@ -427,6 +427,40 @@ async def list_reports(request: Request, project_id: int):
     return {"runs": _mgr(request).list_runs(project_id)}
 
 
+@router.get("/api/projects/{project_id}/reports/preview")
+async def preview_report(request: Request, project_id: int, start_date: date, end_date: date):
+    if start_date >= end_date:
+        raise ServiceError("validation_error", "周报日期范围不合法")
+    conn = request.app.state.conn
+    project = ms.get_project(conn, project_id)
+    tasks = [item for item in ms.list_memories(conn, project_id)["items"]
+             if item["kind"] == "task" and item["value"]["status"] != "cancelled"]
+    start, end = start_date.isoformat(), end_date.isoformat()
+    completed_in_range = sum(
+        item["value"]["status"] == "done" and item["value"].get("completed_on") is not None
+        and start <= item["value"]["completed_on"] < end
+        for item in tasks
+    )
+    root = project["root_path"]
+    date_args = {"start_date": start, "end_date": end}
+    notes, git = await asyncio.gather(
+        asyncio.to_thread(tools.read_notes, root, excerpt_lines=0, **date_args),
+        asyncio.to_thread(tools.read_git_log, root, **date_args),
+        return_exceptions=True,
+    )
+    issues = []
+    for result in (notes, git):
+        if isinstance(result, dict):
+            issues.extend(result["gaps"])
+    return {
+        "active_tasks": sum(item["value"]["status"] != "done" for item in tasks),
+        "completed_in_range": completed_in_range,
+        "notes": len(notes["notes"]) if isinstance(notes, dict) else None,
+        "commits": len(git["commits"]) if isinstance(git, dict) else None,
+        "gaps": issues,
+    }
+
+
 @router.get("/api/runs/{run_id}")
 async def get_run(request: Request, run_id: int):
     return _mgr(request).get_run(run_id)

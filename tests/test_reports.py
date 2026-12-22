@@ -361,6 +361,27 @@ def _start_live_server(app):
     return server, thread, f"http://127.0.0.1:{port}"
 
 
+def test_preview_report_sources_is_read_only(env):
+    from datetime import date, timedelta
+
+    c, project, root = setup(env)
+    today = date.today()
+    (root / "最近笔记.md").write_text("本地测试记录", encoding="utf8")
+    pid = project["id"]
+    run(c.post(f"/api/projects/{pid}/memories", json={
+        "kind": "task", "value": {"title": "完成测试", "status": "done", "completed_on": today.isoformat()},
+    }))
+    url = f"/api/projects/{pid}/reports/preview"
+    result = run(c.get(url, params={"start_date": today.isoformat(),
+                                    "end_date": (today + timedelta(days=1)).isoformat()}))
+    assert result.status_code == 200, result.json()
+    counts = result.json()
+    assert counts["completed_in_range"] == 1 and counts["notes"] >= 1
+    assert "本地测试记录" not in result.text
+    assert not run(c.get(f"/api/projects/{pid}/reports")).json()["runs"]
+    run(c.aclose())
+
+
 def test_sse_progress_events(env):
     import threading
 

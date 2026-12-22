@@ -440,9 +440,14 @@ function setupScreenshotHook(win) {
       try {
         if (!win.isDestroyed() && !win.isVisible()) win.show();
         await win.webContents.executeJavaScript(
-          "new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true)
+          "new Promise(r=>{setTimeout(r,250);requestAnimationFrame(()=>requestAnimationFrame(r))})", true)
           .catch(() => {});
-        const image = await win.webContents.capturePage();
+        let deadline;
+        const image = await Promise.race([
+          win.webContents.capturePage(),
+          new Promise(resolve => { deadline = setTimeout(() => resolve(null), 1000); }),
+        ]).finally(() => clearTimeout(deadline));
+        if (!image) continue;
         const png = image.toPNG();
         if (png && png.length > 1000) {
           fs.writeFileSync(target, png);

@@ -54,22 +54,25 @@ def read_notes(root: str | Path, rel_paths: list[str] | None = None,
         for p in root.rglob("*.md"):
             if any(part.startswith(".") for part in p.relative_to(root).parts):
                 continue
-            candidates.append(p)
+            try:
+                resolved = _safe_path(root, p.relative_to(root).as_posix())
+                if resolved.is_file():
+                    candidates.append(p)
+            except (ServiceError, OSError):
+                continue
         candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         candidates = candidates[:max_files]
-    in_range = 0
     for p in candidates:
         try:
-            text = p.read_text(encoding="utf-8", errors="replace")
             mdate = _local_date(p.stat().st_mtime)
+            if start_date and mdate < start_date:
+                continue
+            if end_date and mdate >= end_date:
+                continue
+            text = p.read_text(encoding="utf-8", errors="replace") if excerpt_lines else ""
         except OSError:
             gaps.append(f"笔记不可读：{p.relative_to(root).as_posix()}")
             continue
-        if start_date and mdate < start_date:
-            continue
-        if end_date and mdate >= end_date:
-            continue
-        in_range += 1
         lines = text.splitlines()[:excerpt_lines]
         excerpt = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(lines))
         notes.append({
@@ -104,6 +107,7 @@ def read_git_log(root: str | Path, start_date: str | None = None,
         cmd.append(f"--since={start_date} 00:00:00")
     if end_date:
         cmd.append(f"--until={end_date} 00:00:00")
+    cmd.extend(["--", "."])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=15)

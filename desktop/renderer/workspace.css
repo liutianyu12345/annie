@@ -1,4 +1,62 @@
 /* 工作区组件沿用 ANNIE 主题。 */
+.memory-nav { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 24px 12px; }
+.memory-nav button[aria-pressed="true"], .task-filters button[aria-pressed="true"],
+.review-section button[aria-pressed="true"] { background: var(--selected-bg); color: var(--selected-text); }
+#view-memory > .page-head { flex-wrap: wrap; }
+.project-progress-row, .task-progress, .task-filters, .task-meta, .task-title {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.task-progress { justify-content: space-between; }
+.task-progress progress { flex-basis: 100%; width: 100%; height: 8px; accent-color: var(--primary); }
+.task-progress h3, .review-section h3 { margin: 0; }
+.task-filters { padding: 16px 0 8px; }
+.task-list { margin: 0; padding: 0; list-style: none; }
+.project-task { display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 12px 0; border-bottom: 1px solid var(--divider); }
+.project-task:last-child { border-bottom: 0; }
+.task-info { min-width: 0; overflow-wrap: anywhere; }
+.task-meta { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.task-change { flex-shrink: 0; min-height: 32px; }
+.review-card { margin-block: 8px; }
+.review-card .mem-actions, .review-section .mem-title { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.memory-editor-error { color: var(--danger); margin-top: 8px; }
+#mem-add { border: 0; margin: 0; padding: 0; min-width: 0; }
+.start-recent { display: flex; gap: 6px 12px; flex-wrap: wrap; justify-content: center; padding-top: 12px; font-size: 12px; }
+.start-recent button { overflow-wrap: anywhere; }
+.chat-progress > summary, .code-block summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 6px 10px; }
+.chat-progress .focus-summary { margin-top: 4px; }
+.turn-memory-note { margin-bottom: 6px; font-size: 12px; color: var(--muted); }
+.composer-files { margin-block: 6px; }
+.composer-files ul { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 5px 0; list-style: none; }
+.composer-files li { padding: 4px 8px; background: var(--selected-bg); border-radius: 7px;
+  max-width: 100%; overflow-wrap: anywhere; font-size: 12px; }
+.turn-receipts > summary, .msg-usage > summary, .run-steps > summary { cursor: pointer; }
+.turn-receipts { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.report-presets { display: flex; flex: 1 0 100%; gap: 8px; flex-wrap: wrap; align-items: center; }
+.report-preview-counts { flex-basis: 100%; }
+.report-presets [aria-pressed="true"] { background: var(--selected-bg); color: var(--selected-text); }
+.run-select .run-line { flex-wrap: wrap; overflow-wrap: anywhere; padding-right: 20px; }
+.run-select .run-time { display: block; }
+.run-more:focus-visible { opacity: 1; }
+.m-state[data-tone="ok"] { color: var(--ok-text); }
+.m-state[data-tone="warn"] { color: var(--warn-text); }
+.m-state[data-tone="error"] { color: var(--err-text); }
+.settings-layout { flex: 1; min-height: 0; align-items: stretch; }
+.settings-nav, .settings-body { min-height: 0; overflow-y: auto; }
+.settings-body { overflow-wrap: anywhere; }
+.graph-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.graph-body { min-height: 0; }
+.graph-tools { position: absolute; bottom: 12px; right: 12px; display: flex; gap: 4px; }
+.graph-notice { position: absolute; top: 8px; left: 12px; padding: 6px; background: var(--panel); }
+.graph-node:focus-visible rect { stroke: var(--primary); stroke-width: 2; }
+.run-select { text-align: left; color: inherit; border: 0; background: transparent; width: 100%; padding: 0; cursor: pointer; }
+.onboard-fields { border: 0; padding: 0; min-width: 0; }
+@media (max-width: 860px) {
+  .settings-layout { flex-direction: column; gap: 8px; }
+  .settings-nav { display: flex; flex-direction: row; flex-wrap: wrap; flex: none; min-width: 0; }
+  .graph-body { flex-direction: column; }
+  .graph-detail { width: auto; max-height: 43%; border-left: 0; border-top: 1px solid var(--divider); }
+}
 .sidebar .brand { padding: 19px 18px 16px; gap: 11px; }
 .brand-name small { color: var(--muted); font-size: 11px; letter-spacing: 1.6px; margin-left: 4px; }
 .new-thread-btn { height: 39px; border-radius: 11px; }

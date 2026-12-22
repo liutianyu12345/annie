@@ -99,9 +99,7 @@ def build_graph(conn, *, scope: str = "project", project_id: int | None = None,
                                   "label": "优先处理", "system": True})
         if include_pending:
             from . import review
-            for rv in review.list_review(conn, "pending"):
-                if rv.get("project_id") != project_id:
-                    continue
+            for rv in review.list_review(conn, "pending", scope="project", project_id=project_id):
                 pl = rv.get("payload") or {}
                 node = {"id": _node_id("review", rv["id"]), "type": "review",
                         "kind": pl.get("kind") or pl.get("dimension"),
@@ -122,6 +120,8 @@ def build_graph(conn, *, scope: str = "project", project_id: int | None = None,
     # 来源节点（展开或聚焦时按需）
     if expand or focus:
         for node in list(nodes.values()):
+            if not expand and node["id"] != focus:
+                continue
             if node["type"] == "memory":
                 row = conn.execute(
                     """SELECT m.id AS message_id, m.content FROM memory_versions v
@@ -185,6 +185,9 @@ def build_graph(conn, *, scope: str = "project", project_id: int | None = None,
                 neighbors.add(e["source"])
         edges = [e for e in edges if e["source"] in neighbors and e["target"] in neighbors]
     node_list = list(nodes.values())
+    if focus in nodes:
+        adjacent = {e["target"] if e["source"] == focus else e["source"] for e in edges}
+        node_list.sort(key=lambda node: 0 if node["id"] == focus else 1 if node["id"] in adjacent else 2)
     if len(node_list) > limit:
         node_list = node_list[:limit]
         keep = {n["id"] for n in node_list}

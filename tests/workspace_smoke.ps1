@@ -12,11 +12,11 @@ $html = Get-Content -LiteralPath $index -Raw -Encoding utf8
 $html.Replace('<script src="app.js">','<script src="workspace_fixture.js"></script><script src="app.js">') |
     Set-Content -LiteralPath $index -Encoding utf8
 $url = ([System.Uri]::new($index)).AbsoluteUri
-$views = [ordered]@{ start="1280,840"; dark="760,680"; search="1000,680"; onboard="900,690"; welcome="1280,840"; fresh="1000,680"; flow="1280,840" }
+$views = [ordered]@{ start="1280,840"; dark="760,680"; search="1000,680"; onboard="900,690"; welcome="1280,840"; fresh="1000,680"; flow="1280,840"; tasks="760,680"; reports="1280,860"; settings="1000,680"; graph="1440,900"; "graph-compact"="760,680"; connection="1000,680"; attachments="1000,680" }
 foreach ($view in $views.Keys) {
     $options = @('--headless=new','--disable-gpu','--no-first-run','--disable-background-networking',
         ('"--user-data-dir=' + $out + '\profile"'), "--window-size=$($views[$view])",
-        '--virtual-time-budget=2200', '--dump-dom', ('"--screenshot=' + $out + '\' + $view + '.png"'), "$url#$view")
+        '--virtual-time-budget=6500', '--dump-dom', ('"--screenshot=' + $out + '\' + $view + '.png"'), "$url#$view")
     $proc = Start-Process -FilePath $Browser -ArgumentList $options -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput "$out\dom.log" -RedirectStandardError "$out\browser.log"
     if (-not $proc.WaitForExit(25000)) { $proc.Kill(); throw "$view timed out" }

@@ -120,7 +120,7 @@ async def run_judge(app, turn_id: int) -> None:
                      "item_key": u.item_key, "value": u.value, "scope": u.scope}
         evidence_ok = bool(u.evidence) and _strip_ws(u.evidence) in content_norm
         candidate_ok = u.item_id is None or u.item_id in candidate_ids
-        if review.is_suppressed(conn, payload_u):
+        if review.is_suppressed(conn, payload_u, project_id):
             continue
         if not evidence_ok or not candidate_ok:
             rid = review.enqueue(conn, turn_id, project_id, payload_u,
@@ -154,7 +154,7 @@ async def run_judge(app, turn_id: int) -> None:
         payload_c = {"type": "profile", "dimension": c.dimension, "claim_key": c.claim_key,
                      "text": c.text, "value": c.value, "aliases": c.aliases, "scope": c.scope}
         evidence_ok = bool(c.evidence) and _strip_ws(c.evidence) in content_norm
-        if review.is_suppressed(conn, payload_c):
+        if review.is_suppressed(conn, payload_c, project_id):
             continue
         scope = "personal" if c.scope == "personal" else "project"
         base = {"type": "profile", "dimension": c.dimension, "text": c.text,

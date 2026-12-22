@@ -52,9 +52,11 @@ def _conn(request: Request):
 
 
 def _event_public(ev: dict) -> dict:
-    return {k: ev[k] for k in ("id", "request_id", "project_id", "source",
-                               "source_message_id", "reply_to_event_id",
-                               "status", "created_at", "handled_at")}
+    public = {k: ev[k] for k in ("id", "request_id", "project_id", "source",
+                                 "source_message_id", "reply_to_event_id",
+                                 "status", "created_at", "handled_at")}
+    public["skip_memory"] = bool((ms.jloads(ev["request_json"]) or {}).get("skip_memory"))
+    return public
 
 
 def _thread_public(request: Request, thread: dict) -> dict:
@@ -260,8 +262,9 @@ async def _run_turn(app, thread_id: int, turn_id: int, attempt_id: str):
         return
     amid = out.get("assistant_message_id")
     bus.publish(key, {"type": "replied", "turn_id": turn_id, "message_id": amid})
-    if not settings.get("auto_learn", True):
-        _finalize_auto_learn_off(conn, turn_id, ev)
+    skip_memory = (ms.jloads(ev["request_json"]) or {}).get("skip_memory")
+    if skip_memory or not settings.get("auto_learn", True):
+        _finalize_auto_learn_off(conn, turn_id, ev, per_turn=bool(skip_memory))
         bus.publish(key, {"type": "judged", "turn_id": turn_id, "applied": 0,
                           "review_pending": review.pending_count(conn),
                           "auto_learn_disabled": True})
@@ -283,12 +286,13 @@ def _persist_stopped(conn, turn_id: int, thread_id: int, partial: str) -> None:
                      (am["id"], now, turn_id))
 
 
-def _finalize_auto_learn_off(conn, turn_id: int, ev: dict) -> None:
+def _finalize_auto_learn_off(conn, turn_id: int, ev: dict, *, per_turn: bool = False) -> None:
     result = ms.jloads(ev["result_json"]) or {}
     result.update({"status": "noop", "applied": [], "noop": [],
                    "clarification": None, "auto_learn_disabled": True,
-                   "receipts": [{"type": "noop", "reason": "auto_learn_disabled",
-                                 "text": "已关闭自动学习"}]})
+                   "receipts": [{"type": "noop",
+                                 "reason": "skip_memory" if per_turn else "auto_learn_disabled",
+                                 "text": "本轮未写入长期记忆" if per_turn else "已关闭自动学习"}]})
     conn.execute("UPDATE memory_events SET status='noop', result_json=?, handled_at=? "
                  "WHERE id=?", (ms.jdumps(result), ms.now_ms(), ev["id"]))
     conn.execute("UPDATE turns SET status='judged', receipts_json=?, updated_at=? "
@@ -308,7 +312,7 @@ async def post_message(request: Request, thread_id: int, body: ChatRequest):
         raise
     thinking_level = _resolve_thinking_level(request, body.thinking_level)
     recv = ms.receive_chat(conn, thread_id, body.content, body.request_id,
-                           body.reply_to_event_id)
+                           body.reply_to_event_id, skip_memory=body.skip_memory)
     ev = recv["event"]
     existing = conn.execute("SELECT * FROM turns WHERE request_id=?",
                             (body.request_id,)).fetchone()
@@ -418,6 +422,9 @@ async def retry_extraction(request: Request, event_id: int):
     row = conn.execute("SELECT * FROM turns WHERE event_id=?", (event_id,)).fetchone()
     if not row:
         raise ServiceError("not_found", "该事件没有轮次记录", 404)
+    event = ms.get_event(conn, event_id)
+    if (ms.jloads(event["request_json"]) or {}).get("skip_memory"):
+        raise ServiceError("invalid_state", "本轮已关闭记忆写入", 409)
     if row["status"] not in ("failed", "replied"):
         raise ServiceError("invalid_state", f"轮次状态 {row['status']} 不可重试提取", 409)
     conn.execute("UPDATE turns SET status='judging', stop_reason=NULL, updated_at=? "
@@ -553,16 +560,39 @@ def patch_memory(request: Request, item_id: int, body: MemoryPatch):
 # ---------- 审核 / 画像 ----------
 
 @router.get("/api/review")
-def get_review(request: Request, status: str = "pending"):
+def get_review(request: Request, status: str = "pending", scope: str | None = None,
+               project_id: int | None = None):
     conn = _conn(request)
-    return {"items": review.list_review(conn, status),
-            "pending": review.pending_count(conn)}
+    _validate_review_scope(conn, scope, project_id)
+    items = review.list_review(conn, status, scope=scope, project_id=project_id)
+    pending = len(items) if status == "pending" else len(
+        review.list_review(conn, scope=scope, project_id=project_id))
+    return {"items": items, "pending": pending}
+
+
+def _validate_review_scope(conn, scope, project_id):
+    if scope not in (None, "project", "personal"):
+        raise ServiceError("validation_error", "审核范围不合法")
+    if scope == "project":
+        if project_id is None:
+            raise ServiceError("validation_error", "请选择审核所属项目")
+        ms.get_project(conn, project_id)
+
+
+@router.get("/api/review/{review_id}")
+def get_review_item(request: Request, review_id: int, scope: str, project_id: int | None = None):
+    conn = _conn(request)
+    _validate_review_scope(conn, scope, project_id)
+    return review.get_review(conn, review_id, scope=scope, project_id=project_id)
 
 
 @router.post("/api/review/{review_id}/decide")
-def decide_review(request: Request, review_id: int, body: dict):
-    res = review.decide(_conn(request), review_id, body.get("action", "approve"),
-                        body.get("edits"))
+async def decide_review(request: Request, review_id: int, body: dict,
+                        scope: str | None = None, project_id: int | None = None):
+    conn = _conn(request)
+    _validate_review_scope(conn, scope, project_id)
+    res = review.decide(conn, review_id, body.get("action", "approve"),
+                        body.get("edits"), scope=scope, project_id=project_id)
     request.app.state.bus.publish("global",
                                   {"type": "review",
                                    "pending": review.pending_count(_conn(request))})

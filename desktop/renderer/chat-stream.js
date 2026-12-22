@@ -31,14 +31,13 @@ function openThreadStream(selection) {
     try {
       const payload = JSON.parse(e.data);
       const pending = payload.review_pending ?? payload.pending;
-      if (typeof pending === 'number') {
-        state.reviewPending = pending;
-        renderSidebar();
-        if (state.view === 'memory' && state.memTab === 'review') loadReview();
+      if (typeof pending === 'number') loadReview();
+      if (payload.applied || (e.type === 'snapshot' && selection.connected)) {
+        invalidateMemories({ keepCurrent: true });
+        if (state.projectId) loadMemories().catch(() => {});
       }
-      if (payload.applied || (e.type === 'snapshot' && selection.connected)) invalidateMemories();
       if (e.type === 'snapshot') selection.connected = true;
-      if (payload.profile && state.view === 'memory' && state.memTab === 'profile') loadProfile();
+      if (payload.profile && state.view === 'memory' && ['profile', 'list'].includes(state.memView)) loadProfile();
     } catch (_) { /* 由消息接口核对持久化状态 */ }
     refresh().then(() => {
       if (selection === threadSelection && state.detailsOpen) loadContextMonitor();

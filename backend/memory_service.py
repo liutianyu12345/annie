@@ -293,11 +293,15 @@ def list_thread_events(conn, thread_id: int) -> list[dict]:
 
 
 def receive_chat(conn, thread_id: int, content: str, request_id: str,
-                 reply_to_event_id: int | None = None) -> dict:
+                 reply_to_event_id: int | None = None, *, skip_memory: bool = False) -> dict:
     """同一事务记录用户消息与 pending 事件；处理重放与请求冲突。"""
     thread = get_thread(conn, thread_id)
     request = {"content": content, "thread_id": thread_id,
                "reply_to_event_id": reply_to_event_id}
+    if skip_memory:
+        request["skip_memory"] = True
+        if reply_to_event_id is not None:
+            raise ServiceError("validation_error", "记忆澄清需要允许写入记忆")
     with transaction(conn):
         ev = find_event_by_request(conn, request_id)
         if ev:

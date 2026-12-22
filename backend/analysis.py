@@ -101,7 +101,9 @@ def learning_counts(conn, project_id: int | None, scope: str) -> dict:
 def _target_messages(conn, scope: str, project_id: int | None) -> list[dict]:
     sql = """SELECT m.id, m.thread_id, m.content, th.project_id
              FROM messages m JOIN threads th ON th.id=m.thread_id
-             WHERE m.role='user' AND th.deleted_at IS NULL"""
+             LEFT JOIN memory_events ev ON ev.source_message_id=m.id
+             WHERE m.role='user' AND th.deleted_at IS NULL
+               AND COALESCE(json_extract(ev.request_json, '$.skip_memory'), 0) = 0"""
     args: tuple = ()
     if scope == "project":
         sql += " AND th.project_id=?"

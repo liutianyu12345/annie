@@ -7,9 +7,18 @@ function queueStreamPaint(selection) {
     selection.paint = null;
     if (selection !== threadSelection || !state.streaming
         || state.view !== 'chat' || state.chatTab !== 'chat') return;
-    const body = document.querySelector('#msg-streaming .md-body');
+    const body = document.getElementById('msg-streaming')?.querySelector('.md-body');
     if (!body) { renderChat(); return; }
-    body.innerHTML = mdToHtml(state.streaming.text);
+    const text = state.streaming.text;
+    // 普通文本直接更新文本节点，出现 Markdown 标记时仍走原有解析和转义。
+    if (text && !/^(?:#|[-+]|\d+[.、)])|[\r\n`*_~<>\[\]\\&]/.test(text)) {
+      if (body.childElementCount !== 1 || body.firstElementChild.tagName !== 'P') {
+        body.replaceChildren(document.createElement('p'));
+      }
+      body.firstElementChild.textContent = text.trim();
+    } else {
+      body.innerHTML = mdToHtml(text);
+    }
     const box = document.getElementById('messages');
     if (box && state.followBottom && state.prefs.followNew) box.scrollTop = box.scrollHeight;
     else if (box && box.scrollTop + box.clientHeight < box.scrollHeight - 48) {

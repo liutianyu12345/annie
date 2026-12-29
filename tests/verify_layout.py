@@ -1,7 +1,7 @@
 """安妮 ANNIE 布局锚点验收：1440×900 逻辑基准，DOM rect 真值 + 截图目检存档。
 
-基准（安妮ANNIE前端设计实施文档）：菜单 40；侧栏 248；页头约 124（含标签，容差 ±8）；
-正文/优先事项/输入器共用 820 居中列（容差 ±2）；优先事项摘要最小高 66。
+基准（前端 UI 与交互重设计方案）：菜单 40，侧栏 248，会话头 60，
+正文与输入器最大宽度 760，进度摘要居中折叠。
 用法：G:\\anaconda3\\python.exe tests/verify_layout.py [--size 1440x900]
 """
 from __future__ import annotations
@@ -27,11 +27,11 @@ PROBE_JS = """
     return {left: b.left, top: b.top, width: b.width, height: b.height, bottom: b.bottom}; };
   const tb = document.querySelector('.titlebar');
   const side = document.querySelector('.sidebar') || document.querySelector('aside');
-  const head = document.querySelector('.chat-header') || document.querySelector('header.chat-head');
+  const head = document.querySelector('.chat-head');
   const comp = document.querySelector('.composer');
-  const sum = document.querySelector('.focus-summary');
-  const tab = document.querySelector('[data-action="chat-tab"].active');
-  const col = document.querySelector('.messages') || document.querySelector('[class*=msg-list]');
+  const sum = document.querySelector('.chat-progress > summary');
+  const tab = document.querySelector('.chat-tabs-row');
+  const col = document.querySelector('.msg-col');
   const cs = getComputedStyle(document.body);
   return {menu: r(tb), side: r(side), header: r(head), composer: r(comp),
           summary: r(sum), tab: r(tab), messages: r(col),
@@ -83,26 +83,23 @@ def main():
         rows.append(("菜单高", d["menu"]["height"], 40, 1))
     if d["side"]:
         rows.append(("侧栏宽", d["side"]["width"], 248, 1))
-    if d["header"]:
-        rows.append(("页头高(约124)", d["header"]["height"], 124, 8))
-    if d["tab"]:
-        rows.append(("标签底线y", d["tab"]["bottom"], 164, 8))
-    if d["composer"]:
-        rows.append(("输入器宽", d["composer"]["width"], 820, 2))
-        rows.append(("输入器左沿", d["composer"]["left"], 431, 2))
-    if d["summary"]:
-        rows.append(("摘要高≥66", d["summary"]["height"], 66, None))
-        rows.append(("摘要左沿", d["summary"]["left"], 431, 2))
+    if not (d["header"] and d["tab"] and d["composer"] and d["messages"]):
+        raise RuntimeError("缺少会话布局锚点，请使用已有会话的测试库")
+    head, tabs, composer, column = (d[key] for key in ("header", "tab", "composer", "messages"))
+    rows.append(("会话头高", head["height"], 60, 2))
+    rows.append(("标签组居中", tabs["top"] + tabs["height"]/2, head["top"] + head["height"]/2, 2))
+    rows.append(("输入器宽", composer["width"], 760, 2))
+    rows.append(("消息列宽", column["width"], 760, 2))
+    rows.append(("输入器对齐", composer["left"], column["left"], 8))
+    if d["summary"] and d["summary"]["width"]:
+        summary = d["summary"]
+        rows.append(("摘要居中", summary["left"] + summary["width"]/2, column["left"] + column["width"]/2, 2))
     ok = True
     print(f"{'锚点':<14}{'实测':>9}{'基准':>8}{'偏差':>8}  判定")
     for name, got, want, tol in rows:
-        if tol is None:
-            good = got >= want
-            print(f"{name:<14}{got:>9.1f}{want:>8}{'':>8}  {'PASS' if good else 'FAIL'}")
-        else:
-            dev = got - want
-            good = abs(dev) <= tol
-            print(f"{name:<14}{got:>9.1f}{want:>8}{dev:>+8.1f}  {'PASS' if good else 'FAIL'}")
+        dev = got - want
+        good = abs(dev) <= tol
+        print(f"{name:<14}{got:>9.1f}{want:>9.1f}{dev:>+8.1f}  {'PASS' if good else 'FAIL'}")
         ok &= good
     print("总体：", "PASS" if ok else "FAIL")
     return 0 if ok else 1

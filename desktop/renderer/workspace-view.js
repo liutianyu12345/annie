@@ -52,6 +52,11 @@ function renderSidebar() {
         ${icon('target', 14)} 模型状态<span class="m-state" data-tone="${connection.tone}">${connection.label}</span>
       </button>
     </div>`;
+  for (const btn of root.querySelectorAll('.new-thread-btn,.side-nav-item,.model-entry')) {
+    const label = btn.childNodes;
+    btn.title = [...label].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent.trim()).join('').trim();
+    btn.setAttribute('aria-label', btn.title);
+  }
   root.querySelector('.ws-tree').scrollTop = scroll;
 }
 

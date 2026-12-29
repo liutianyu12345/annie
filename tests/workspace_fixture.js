@@ -48,6 +48,8 @@ fixture();
 
 
 // 无需联网或模型。首次渲染结束后按用户操作顺序检查各入口。
+let rendererError;
+window.addEventListener('error', event => { rendererError = event.error || new Error(event.message); });
 async function exerciseWorkspace() {
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const check = (ok, label) => { if (!ok) throw new Error(label); };
@@ -89,6 +91,207 @@ async function exerciseWorkspace() {
   check(document.body.scrollWidth <= innerWidth &&
     document.querySelector('.composer').getBoundingClientRect().bottom <= innerHeight, '输入区可见');
   if (view === 'dark' || view === 'start') return;
+  if (view === 'benchmark' || view === 'long-chat') {
+    state.messages = Array.from({length:300}, (_, i) => ({
+      id:i+1, role:i%2 ? 'assistant':'user', created_at:1700000000+i,
+      content:i%2 ? '已核对发布记录。\n\n- 验证安装与升级\n- 排查阻塞任务\n\n' + '项目进展与资料来源。'.repeat(8) : '本周任务如何安排？'
+    }));
+    state.streaming = {turnId:1,attemptId:'bench',seq:0,text:''};
+    state.activeTurn = {turn_id:1,attempt_id:'bench'};
+    state.followBottom = true;
+    renderChat();
+    const original = document.getElementById('msg-1');
+    if (view === 'long-chat') {
+      const box = document.getElementById('messages');
+      box.scrollTop = Math.round(box.scrollHeight / 2);
+      const anchor = [...box.querySelectorAll('.msg')].find(m =>
+        m.getBoundingClientRect().bottom > box.getBoundingClientRect().top);
+      const offset = () => anchor.getBoundingClientRect().top - box.getBoundingClientRect().top;
+      const before = offset();
+      const field = document.getElementById('composer-input');
+      field.value = '保留阅读位置和草稿';
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+      field.setSelectionRange(1, 4);
+      for (const action of ['toggle-details','pin-details','reading-mode','reading-mode']) {
+        document.querySelector('[data-action="'+action+'"]').click();
+        check(Math.abs(offset()-before) < 3 && field.selectionStart===1 && field.selectionEnd===4 &&
+          field.value==='保留阅读位置和草稿', '长会话锚点与草稿 '+action);
+      }
+      state.followBottom = false;
+      // Edge 虚拟时钟在截图前只提交少数帧，逐步驱动模拟帧以覆盖所有语法切换。
+      const schedule = window.requestAnimationFrame;
+      let paint;
+      window.requestAnimationFrame = callback => { paint = callback; return 1; };
+      try {
+        for (const text of ['普通正文','## 项目进度','- 完成任务','**核对来源**','1. 安装','> 记录','<img onerror=alert(1)>']) {
+          state.streaming.text = text;
+          queueStreamPaint(threadSelection);
+          paint(performance.now());
+          const body = document.getElementById('msg-streaming').querySelector('.md-body');
+          check(body.innerHTML === mdToHtml(text) && Math.abs(offset()-before) < 3 &&
+            original === document.getElementById('msg-1'), '上翻期间增量更新 '+text);
+        }
+      } finally {
+        window.requestAnimationFrame = schedule;
+      }
+      return;
+    }
+    const run = () => {
+      const start = performance.now();
+      for (let i=0; i<30; i++) {
+        state.streaming.text += '第' + i + '条任务进度，核对来源。';
+        queueStreamPaint(threadSelection);
+      }
+      return new Promise(resolve => requestAnimationFrame(() => {
+        const live = document.querySelector('#msg-streaming .md-body');
+        check(live && live.textContent.includes('第29条') && original && document.getElementById('msg-1') === original, '流式更新节点与内容');
+        live.getBoundingClientRect();
+        resolve(performance.now() - start);
+      }));
+    };
+    // 保留单帧批处理测量，同时跨 30 帧检查连续增量和绘制后的回调。
+    window.measureFrames = async () => {
+      state.streaming.text = '';
+      const live = document.getElementById('msg-streaming').querySelector('.md-body');
+      live.replaceChildren();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const start = performance.now();
+      for (let i = 0; i < 30; i++) {
+        state.streaming.text += '第' + i + '条任务进度，核对来源。';
+        queueStreamPaint(threadSelection);
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        check(live.textContent.includes('第' + i + '条') && original &&
+          document.getElementById('msg-1') === original, '连续帧增量更新');
+      }
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      return performance.now() - start;
+    };
+    window.measureTurn = async () => {
+      state.streaming.text = '';
+      const live = document.querySelector('#msg-streaming .md-body');
+      live.replaceChildren();
+      live.getBoundingClientRect();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      return run();
+    };
+    return;
+  }
+  if (view === 'draft' || view === 'chat-review') {
+    state.messages = [{id:1, role:'user', content:'周五能按时发布吗？', created_at:1700000000},
+      {id:2,role:'assistant',content:'**目前还有一项阻塞。** 建议今天完成安装验证，给周五的回归测试留出时间。\n\n- 今天确认依赖版本，完成签名\n- 明天验证安装和升级流程',created_at:1700000030}];
+    renderChat();
+    const field = document.getElementById('composer-input');
+    field.value = '今天确认依赖';
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+    if (view === 'chat-review') return;
+    document.getElementById('details-toggle').click();
+    document.querySelector('[data-action=task-followup]').click();
+    check(!state.sending && state.composerDraft.startsWith('今天确认依赖') && state.composerDraft.includes('补充测试'), '催办只追加草稿');
+    check(!document.querySelector('.overlay-open'), '窄窗返回输入区');
+    return;
+  }
+  if (view === 'meter') {
+    state.view = 'usage';
+    state.usage = {day:[{calls:2,total:2360,seconds:3.2,input:1200,cached:0,output:1160}],model:[],calls:[],prices:{},loaded:true};
+    document.querySelector('#view-chat').classList.add('hidden');
+    document.querySelector('#view-usage').classList.remove('hidden');
+    renderUsage();
+    check(document.querySelectorAll('.usage-overview dd').length===4, '用量汇总');
+    check(document.querySelector('.usage-overview').textContent.includes('无法估算'), '费用未上报');
+    return;
+  }
+  if (['edge859','edge860','edge1179','edge1180','small','large','violet','teal','blue','violet-dark','teal-dark','blue-dark'].includes(view)) {
+    const [palette, dark] = view.split('-');
+    if (Object.hasOwn(annieTheme.palettes, palette)) {
+      state.prefs.palette = palette;
+      state.prefs.theme = dark ? 'dark':'light';
+    }
+    if (view === 'small') state.prefs.fontScale = 0.92;
+    if (view === 'large') state.prefs.fontScale = 1.1;
+    applyPrefs();
+    const width = Math.round(innerWidth / state.prefs.fontScale);
+    check(document.body.classList.contains('narrow') === (width < 860),'窄窗切换');
+    if (width >= 860) check(document.querySelector('#sidebar').clientWidth + 1 === (width >= 1180 ? 248 : 216),'导航宽度');
+    for (const node of document.querySelectorAll('.chat-head,.composer-bar,.composer,.start-actions,.main')) {
+      check(node.scrollWidth <= node.clientWidth + 2,'布局溢出 ' + node.className);
+    }
+    if (width < 860) {
+      document.querySelector('[data-action=toggle-sidebar]').click();
+      check(document.getElementById('main').inert,'背景焦点隔离');
+      document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      check(!document.getElementById('main').inert,'侧栏退出');
+    }
+    return;
+  }
+  if (['desk','reading','drawer','palette','rail','phone','zoom','classic'].includes(view)) {
+    const click = selector => {
+      const btn = document.querySelector(selector);
+      check(btn, selector);
+      btn.click();
+      if (rendererError) throw rendererError;
+    };
+    const act = a => click('[data-action="' + a + '"]');
+    const page = document.querySelector('#chat-page');
+    const input = document.getElementById('composer-input');
+    input.value = '明天安排安装验证';
+    input.dispatchEvent(new Event('input', {bubbles:true}));
+    input.setSelectionRange(2,5);
+    if (view === 'palette') {
+      switchView('settings');
+      for (const theme of ['dark','light']) {
+        for (const palette of Object.keys(annieTheme.palettes)) {
+          click('[data-action=set-theme][data-theme=' + theme + ']');
+          click('[data-action=set-palette][data-palette=' + palette + ']');
+          check(getComputedStyle(document.body).getPropertyValue('--primary').trim() ===
+            annieTheme.colors(palette, theme === 'dark').primary, '主题同步');
+        }
+      }
+      act('reduce-motion');
+      check(document.documentElement.classList.contains('reduce-motion'), '减少动效');
+      act('reset-appearance');
+      check(state.prefs.palette === 'violet' && state.prefs.fontScale === 1, '外观重置');
+      return;
+    }
+    if (view === 'classic') {
+      openWorkspaceSearch(currentProject());
+      check(document.querySelectorAll('#workspace-search .search-item').length === 3,'快捷命令');
+      return;
+    }
+    if (view === 'rail') act('toggle-sidebar');
+    if (view === 'zoom') { state.prefs.fontScale = 1.1; applyPrefs(); }
+    act('toggle-details');
+    await pause(80);
+    let drawer = document.getElementById('details-drawer');
+    check(!drawer.inert && drawer.querySelector('.panel-task'), '任务列表');
+    check(page.classList.contains('docked') === (page.clientWidth >= 880 && !document.body.classList.contains('narrow')), '抽屉宽度');
+    check(document.body.scrollWidth <= innerWidth + 1, '工作区横向滚动');
+    check(input === document.getElementById('composer-input') && input.selectionStart === 2 && input.selectionEnd === 5, '保留选区');
+    if (view === 'phone' || view === 'drawer') {
+      check(drawer.contains(document.activeElement) && document.querySelector('.chat-body').inert, '覆盖层焦点 ' + document.activeElement.outerHTML.slice(0,100));
+    }
+    if (view === 'reading') {
+      act('reading-mode');
+      check(document.body.classList.contains('reading') && drawer.inert, '专注布局');
+      document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+      check(!document.body.classList.contains('reading') && !drawer.inert,'专注模式退出');
+      act('reading-mode');
+    }
+    if (view === 'desk') {
+      act('pin-details');
+      check(state.prefs.panelPinned,'固定进度');
+      click('[data-action=toggle-details][aria-label="关闭详情"]');
+      drawer = document.getElementById('details-drawer');
+      check(drawer.inert && !state.prefs.panelPinned, '关闭并取消固定 ' + [drawer.inert,state.detailsOpen,state.prefs.panelPinned]);
+      act('toggle-details');
+    }
+    check(!drawer.closest('#chat-page').scrollLeft, '面板打开横向滚动');
+    const inputBox = input.getBoundingClientRect();
+    const bounds = page.getBoundingClientRect();
+    check(inputBox.left >= bounds.left && inputBox.right <= bounds.right + 1,'输入框超出主区域');
+    check(inputBox.bottom <= innerHeight && inputBox.width > 200,'输入框尺寸');
+    check(document.querySelector('.chat-head').scrollWidth <= document.querySelector('.chat-head').clientWidth + 1, '会话标题横向溢出');
+    return;
+  }
   document.querySelector('[data-action=quick-prompt]').click();
   check(state.composerDraft === '今天的进展是：', '预填草稿');
   document.dispatchEvent(new KeyboardEvent('keydown', {key:'k', ctrlKey:true}));
@@ -488,5 +691,8 @@ async function exerciseOptimization(view, check, pause) {
   persistPrefs();
   openProjectTasks('all');
 }
-exerciseWorkspace().then(() => document.body.dataset.check = 'passed')
+exerciseWorkspace().then(() => {
+  if (rendererError) throw rendererError;
+  document.body.dataset.check = 'passed';
+})
   .catch(err => { document.body.dataset.check = 'failed ' + err.stack; });

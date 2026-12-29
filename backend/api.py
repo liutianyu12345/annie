@@ -787,7 +787,7 @@ def get_settings(request: Request):
     out = {k: d.get(k, v) for k, v in SETTINGS_DEFAULTS.items()}
     out["data_dir"] = str(request.app.state.data_dir)
     out["exports_dir"] = str(request.app.state.exports_dir)
-    out["version"] = "0.2.7"
+    out["version"] = "0.2.8"
     return out
 
 
@@ -808,7 +808,7 @@ def put_settings(request: Request, body: dict):
     out = {k: d.get(k, v) for k, v in SETTINGS_DEFAULTS.items()}
     out["data_dir"] = str(request.app.state.data_dir)
     out["exports_dir"] = str(request.app.state.exports_dir)
-    out["version"] = "0.2.7"
+    out["version"] = "0.2.8"
     return out
 
 

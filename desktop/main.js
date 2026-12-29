@@ -26,16 +26,11 @@ const backendOutput = []; // 仅内存缓冲，用于启动失败诊断；不落
 
 nativeTheme.themeSource = 'system';
 
+const annieTheme = require('./renderer/theme');
+let palette = 'violet';
 function themeColors() {
   const dark = nativeTheme.shouldUseDarkColors;
-  return {
-    dark,
-    canvas: dark ? '#15111F' : '#FAF8FE',
-    menu: dark ? '#191426' : '#F2ECFA',
-    symbol: dark ? '#F4F0FB' : '#251A35',
-    text: dark ? '#F4F0FB' : '#251A35',
-    muted: dark ? '#BAAFCC' : '#665879',
-  };
+  return { dark, ...annieTheme.colors(palette, dark) };
 }
 
 function syncNativeTheme() {
@@ -73,14 +68,16 @@ function writePreferences(patch) {
   try {
     fs.mkdirSync(path.dirname(preferencesFile()), { recursive: true });
     fs.writeFileSync(preferencesFile(), JSON.stringify(next, null, 2), 'utf8');
-  } catch (_) { /* 偏好写失败不影响主流程 */ }
+  } catch (_) { throw new Error("无法保存本地偏好"); }
   return next;
 }
 
 function applyPreferences(prefs) {
   const theme = ['light', 'dark', 'system'].includes(prefs && prefs.theme)
     ? prefs.theme : 'system';
+  palette = annieTheme.normalize(prefs || {}).palette;
   nativeTheme.themeSource = theme;
+  syncNativeTheme();
 }
 
 applyPreferences(readPreferences());

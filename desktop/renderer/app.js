@@ -274,6 +274,7 @@ const state = {
   collapsedEvents: new Set(),
   traceExpanded: new Set(),
   detailsOpen: false,
+  focusMode: false,
   // ---- 修复文档：会话树/线程模型/流式/草稿/设置 ----
   expandedProjectId: null,
   threadModelPref: null, // 新建会话前暂存的模型选择 {provider_id,model_id}|null
@@ -321,8 +322,10 @@ function currentProject() {
 // ---------- 弹窗（支持栈式返回） ----------
 
 const modalStack = [];
+let modalReturnFocus;
 
 function pushModal(title, bodyHtml, footHtml = '') {
+  if (!modalStack.length) modalReturnFocus = document.activeElement;
   modalStack.push({ title, bodyHtml, footHtml });
   renderModal();
 }
@@ -336,7 +339,13 @@ function closeAllModals() { modalStack.length = 0; renderModal(); }
 
 function renderModal() {
   const root = document.getElementById('modal-root');
-  if (!modalStack.length) { root.classList.add('hidden'); root.innerHTML = ''; return; }
+  if (!modalStack.length) {
+    root.classList.add('hidden');
+    root.innerHTML = '';
+    modalReturnFocus?.focus({preventScroll:true});
+    modalReturnFocus = null;
+    return;
+  }
   const top = modalStack[modalStack.length - 1];
   root.classList.remove('hidden');
   root.innerHTML = `
@@ -349,6 +358,7 @@ function renderModal() {
       <div class="modal-body">${top.bodyHtml}</div>
       ${top.footHtml ? `<div class="modal-foot">${top.footHtml}</div>` : ''}
     </div>`;
+  root.querySelector('.modal-x')?.focus({preventScroll:true});
 }
 
 // ---------- 弹出菜单（溢出 / ＋） ----------
@@ -360,6 +370,8 @@ function showPopover(anchor, items) {
   root.classList.remove('hidden');
   const pop = root.firstElementChild;
   const r = anchor.getBoundingClientRect();
+  popoverTrigger = anchor;
+  pop.querySelector('button')?.focus({preventScroll:true});
   const left = Math.min(Math.max(8, r.left), window.innerWidth - pop.offsetWidth - 8);
   let top = r.bottom + 6;
   if (top + pop.offsetHeight > window.innerHeight - 8) top = Math.max(8, r.top - pop.offsetHeight - 6);
@@ -367,6 +379,7 @@ function showPopover(anchor, items) {
   pop.style.top = `${top}px`;
 }
 
+let popoverTrigger;
 function closePopover() {
   const root = document.getElementById('popover-root');
   root.classList.add('hidden');
@@ -556,6 +569,8 @@ async function selectThread(tid) {
 }
 
 function activateThread(tid) {
+  state.focusMode = false;
+  state.detailsOpen = state.prefs.panelPinned && !document.body.classList.contains('narrow');
   closeThreadStream();
   state.skipTurnMemory = false;
   state.chatTab = 'chat';
@@ -616,6 +631,10 @@ function fetchMemories() {
       if (state.projectId === pid && memoriesRequest === request) {
         if (!state.memories) state.taskLoadError = errorText(err);
         if (state.view === 'memory') renderMemory();
+        if (state.view === 'chat' && state.detailsOpen) {
+          const body = document.querySelector('#details-drawer .drawer-body');
+          if (body) body.innerHTML = drawerHtml();
+        }
       }
       throw err;
     }).finally(() => { if (memoriesRequest === request) memoriesRequest = null; });
@@ -623,7 +642,7 @@ function fetchMemories() {
 }
 
 function ensureMemoriesCache() {
-  if (!state.memories && state.projectId && !memoriesRequest) fetchMemories().catch(() => {});
+  if (!state.memories && !state.taskLoadError && state.projectId && !memoriesRequest) fetchMemories().catch(() => {});
 }
 
 function refreshThread(selection = threadSelection) {
@@ -1861,13 +1880,20 @@ async function submitProject() {
 // ---------- 视图切换与壳层 ----------
 
 function switchView(view) {
+  if (view !== 'chat') {
+    state.focusMode = false;
+    state.detailsOpen = state.prefs.panelPinned && !document.body.classList.contains('narrow');
+  }
+  if (document.body.classList.contains('narrow')) state.sidebarOpen = false;
   state.view = view;
+  document.body.classList.toggle('reading', !!state.focusMode);
   document.querySelectorAll('[data-nav-view]').forEach((b) =>
     b.classList.toggle('active', b.dataset.navView === view));
   ['chat', 'memory', 'report', 'model', 'config', 'usage', 'settings'].forEach((v) => {
     document.getElementById(`view-${v}`).classList.toggle('hidden', v !== view);
   });
   renderCurrentView();
+  applyResponsive();
   if (view === 'memory' && state.memView === 'graph') loadMemoryGraph();
   if (view === 'memory' && state.projectId) {
     loadMemories().catch(handleApiError);
@@ -1906,9 +1932,14 @@ function renderCurrentView() {
 }
 
 function applyResponsive() {
-  const w = document.body.clientWidth || window.innerWidth;
+  const w = Math.round(window.innerWidth / (Number(state.prefs.fontScale) || 1));
+  document.body.style.setProperty('--side-w', w >= 1180 ? '248px' : '216px');
   const wasNarrow = document.body.classList.contains('narrow');
   document.body.classList.toggle('narrow', w < 860);
+  if (wasNarrow !== (w < 860)) {
+    state.sidebarOpen = w >= 860;
+    state.detailsOpen = w >= 860 && state.prefs.panelPinned;
+  }
   if (w < 860) {
     document.body.classList.remove('sidebar-collapsed');
     document.body.classList.toggle('sidebar-open', state.sidebarOpen);
@@ -1921,9 +1952,7 @@ function applyResponsive() {
 }
 
 function applyCompact() {
-  const main = document.getElementById('main');
-  const page = document.getElementById('chat-page');
-  if (main && page) page.classList.toggle('compact', main.clientWidth < 826);
+  syncLayout();
 }
 
 // ---------- 会话页 ----------
@@ -2191,7 +2220,8 @@ const openWorkspaceSearch = createWorkspaceSearch({
 
 async function openWorkspaceResult({ projectId, threadId, messageId }) {
   state.chatTab = 'chat';
-  state.detailsOpen = false;
+  state.detailsOpen = state.prefs.panelPinned && !document.body.classList.contains('narrow');
+  state.focusMode = false;
   if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); }
   switchView('chat');
   try {
@@ -2231,11 +2261,11 @@ function focusSummaryHtml() {
   const value = focus && focus.value.task_id != null ? findTaskTitle(focus.value.task_id) : '暂无优先事项';
   const pending = focusPendingClarification();
   const tasks = projectTasks(mem);
-  if (!tasks.length && !pending) return '';
+  if (!tasks.length) return pending ? '<button class="btn small" data-action="toggle-details">优先事项待确认</button>' : '';
   const done = tasks.filter(task => task.value.status === 'done').length;
   const blocked = tasks.filter(task => task.value.status === 'blocked').length;
-  return `<details class="chat-progress" ${threadSelection.progressOpen === false ? '' : 'open'}>
-    <summary>项目进度 · 已完成 ${done} / ${tasks.length} 项</summary>
+  return `<details class="chat-progress" ${threadSelection.progressOpen ? 'open' : ''}>
+    <summary>已完成 ${done} / ${tasks.length} 项${blocked ? '　⚠ ' + blocked + ' 项阻塞' : ''}</summary>
     <div class="focus-summary">
     <span class="focus-star">${icon('star', 18)}</span>
     <div class="focus-main">
@@ -2249,7 +2279,11 @@ function focusSummaryHtml() {
 
 let lastOnboardForm = '';
 function renderChat() {
+  document.body.classList.toggle('reading', state.view === 'chat' && state.focusMode);
   const root = document.getElementById('view-chat');
+  const previousStream = root.querySelector('#msg-streaming');
+  const previousDrawer = root.querySelector('.drawer-body');
+  const openSections = [...root.querySelectorAll('.drawer-body details')].map(section => section.open);
   const p = currentProject();
   const previousInput = document.getElementById('composer-input');
   const caret = previousInput && previousInput === document.activeElement && previousInput.value === state.composerDraft
@@ -2281,13 +2315,15 @@ function renderChat() {
   const starting = !state.messages.length && !state.events.length && !state.streaming && !state.sending
     && ![...pendingRequests.values()].some(r => r.threadId === state.threadId);
   root.innerHTML = `
-    <div class="chat-page" id="chat-page">
+    <div class="chat-page" id="chat-page" data-project="${esc(state.projectId)}">
       <div class="chat-head">
         <div class="chat-path">${icon('folder', 14)}<span class="path-name">${esc(p ? p.name : '未选择项目')}</span>
           <span id="session-usage">${esc(threadUsageLabel())}</span></div>
         <div class="chat-title-row">
           <h1 class="chat-title" title="${esc(title)}">${esc(title)}</h1>
-          <button class="details-btn ${state.detailsOpen ? 'active' : ''}" data-action="toggle-details" id="details-toggle" aria-label="项目详情" title="项目详情">${icon('drawer', 15)} 项目详情</button>
+          <button class="icon-btn quick-theme" data-action="toggle-scheme" aria-label="切换深浅色" title="切换深浅色">◐</button>
+          <button class="btn small" id="reading-toggle" data-action="reading-mode">${state.focusMode ? '退出专注' : '专注'}</button>
+          <button class="details-btn ${state.detailsOpen ? 'active' : ''}" data-action="toggle-details" id="details-toggle" aria-label="项目进度与详情" title="项目进度与详情" aria-controls="details-drawer">${icon('drawer', 15)} 项目进度</button>
         </div>
         <div class="chat-tabs-row" role="tablist">
           <button class="tab ${state.chatTab === 'chat' ? 'active' : ''}" data-action="chat-tab" data-tab="chat" role="tab" aria-selected="${state.chatTab === 'chat'}">${icon('chat', 15)} 对话</button>
@@ -2306,10 +2342,11 @@ function renderChat() {
               ${p ? '' : 'disabled'}>${esc(state.composerDraft)}</textarea>
             <input id="composer-file-picker" type="file" class="hidden" multiple accept=".txt,.md,.markdown,.csv,.json">
             ${composerFilesHtml()}
-            ${state.skipTurnMemory ? `<div class="turn-memory-note" role="status">
+            ${state.skipTurnMemory && !composerFiles.get(draftKey())?.length ? `<div class="turn-memory-note" role="status">
               本轮只保留聊天记录。<button class="link-btn" data-action="toggle-turn-memory">恢复记忆写入</button>
             </div>` : ''}
             <div class="composer-bar">
+              <button class="memory-choice" data-action="toggle-turn-memory" aria-pressed="${!state.skipTurnMemory && !composerFiles.get(draftKey())?.length}" ${composerFiles.get(draftKey())?.length ? 'disabled' : ''}>${icon('db',14)}${composerFiles.get(draftKey())?.length || state.skipTurnMemory ? '本轮不记忆' : '记忆开启'}</button>
               <button class="plus-btn" data-action="plus-menu" data-popover aria-label="工具菜单" title="工具菜单">＋</button>
               <button class="model-picker" data-action="picker-open" data-popover aria-label="选择当前模型" title="全应用当前模型">${icon('target', 13)}<span class="m-name">${esc(activeModelLabel())}</span>${icon('chevdown', 12)}</button>
               <button class="model-picker thinking-picker" data-action="thinking-open" data-popover aria-label="选择思考程度" title="思考程度（下一轮生效）">${esc(thinkingLabel())}${icon('chevdown', 12)}</button>
@@ -2321,13 +2358,26 @@ function renderChat() {
       </div>` : `
       <div class="trace-list" id="trace-list"><div class="trace-col">${renderTrace()}</div></div>`}
       <button class="new-msg-jump ${follow || state.chatTab !== 'chat' ? 'hidden' : ''}" id="new-msg-jump" data-action="jump-bottom">查看新消息 ↓</button>
+      <div class="drawer-shade" data-action="toggle-details"></div>
       <div class="details-drawer ${state.detailsOpen ? 'open' : ''}" id="details-drawer" aria-label="项目详情" aria-hidden="${!state.detailsOpen}">
-        <div class="drawer-head">项目详情<span style="flex:1"></span>
+        <div class="drawer-head">项目进度<span style="flex:1"></span>
+          <button class="btn small" data-action="pin-details" aria-pressed="${state.prefs.panelPinned}">${state.prefs.panelPinned ? '取消固定' : '固定面板'}</button>
           <button class="icon-btn" data-action="toggle-details" aria-label="关闭详情">${icon('x')}</button></div>
-        <div class="drawer-body">${drawerHtml()}</div>
+        <div class="drawer-body">${state.detailsOpen ? drawerHtml() : ''}</div>
       </div>
     </div>`;
   // 滚动位置：跟随底部则贴底；上翻阅读则保留位置
+  applyCompact();
+  if (previousStream && !state.streaming && previousStream.closest('#messages')?.dataset.thread === String(state.threadId)
+      && state.messages.at(-1)?.role === 'assistant') {
+    document.getElementById('msg-' + state.messages.at(-1).id)?.classList.add('just-finished');
+  }
+  if (state.detailsOpen && previousDrawer && previousDrawer.closest('#chat-page')?.dataset.project === String(state.projectId)) {
+    root.querySelectorAll('.drawer-body details').forEach((section, i) => {
+      if (i < openSections.length) section.open = openSections[i];
+    });
+    root.querySelector('.drawer-body').scrollTop = previousDrawer.scrollTop;
+  }
   const nb = document.getElementById('messages');
   if (nb) {
     if (threadSelection.highlight) document.getElementById(`msg-${threadSelection.highlight}`)?.classList.add('flash');
@@ -2342,7 +2392,7 @@ function renderChat() {
   const ta = document.getElementById('composer-input');
   if (ta) {
     autosizeComposer(ta);
-    if ((caret || state.composerFocused) && !ta.disabled && !document.querySelector('dialog[open]')) {
+    if ((caret || state.composerFocused) && !ta.disabled && !ta.closest('[inert]') && !document.querySelector('dialog[open]')) {
       ta.focus({ preventScroll: true });
       ta.setSelectionRange(...(caret || [ta.value.length, ta.value.length]));
     }
@@ -2352,9 +2402,9 @@ function renderChat() {
 
 function autosizeComposer(ta) {
   ta.style.height = 'auto';
-  const h = Math.min(ta.scrollHeight, 200);
+  const h = Math.min(ta.scrollHeight, 148);
   ta.style.height = `${Math.max(h, 44)}px`;
-  ta.style.overflowY = ta.scrollHeight > 200 ? 'auto' : 'hidden';
+  ta.style.overflowY = ta.scrollHeight > 148 ? 'auto' : 'hidden';
 }
 
 function updateComposerControls() {
@@ -2409,7 +2459,7 @@ function renderMessages() {
   if (state.streaming && state.streaming.turnId) {
     const text = state.streaming.text || '';
     html += `<div class="msg assistant streaming" id="msg-streaming">
-      <div class="annie-head"><img src="${MASCOT}" alt=""><span class="a-name">安妮</span><span class="a-time">正在回复…</span></div>
+      <div class="annie-head" role="status"><img src="${MASCOT}" alt=""><span class="a-name">安妮</span><span class="a-time">正在回复…</span></div>
       <div class="md-body">${text ? mdToHtml(text) : '<span class="typing-dots">正在生成…</span>'}</div>
     </div>`;
   }
@@ -2631,26 +2681,27 @@ function drawerHtml() {
   const recent = mem ? [...mem.items].sort((a, b) => b.valid_from - a.valid_from).slice(0, 5) : [];
   const clarify = state.events.filter((e) => e.status === 'needs_clarification');
   return `
+    ${taskPanelHtml()}
     <div class="drawer-section"><h4>当前优先事项</h4>
       <div class="drawer-item">${focus ? esc(valueSummary('focus', focus.value)) : '（暂无记录）'}
         ${focusPendingClarification() ? '<span class="badge amber" style="margin-left:6px">待确认</span>' : ''}
         <div style="margin-top:6px"><button class="link-btn" data-action="nav" data-view="memory">打开项目记忆</button></div>
       </div>
     </div>
-    <div class="drawer-section"><h4>近期记忆变更</h4>
+    <details class="drawer-section"><summary>近期记忆变更</summary>
       ${recent.length ? recent.map((it) => `
         <div class="drawer-item">${kindBadge(it.kind)} ${esc(valueSummary(it.kind, it.value))}
           <div class="muted" style="margin-top:4px">${esc(fmtTime(it.valid_from))}
             <button class="link-btn" data-action="open-item-source" data-item-id="${esc(it.id)}" data-version="${esc(it.version)}">来源</button></div>
         </div>`).join('') : '<div class="drawer-item muted">暂无记忆变更。</div>'}
-    </div>
-    <div class="drawer-section"><h4>未解澄清（${clarify.length}）</h4>
+    </details>
+    <details class="drawer-section" ${clarify.length ? "open" : ""}><summary>未解澄清（${clarify.length}）</summary>
       ${clarify.length ? clarify.map((ev) => `
         <div class="drawer-item">${esc((ev.result && ev.result.clarification && ev.result.clarification.question) || '需要进一步确认')}
           <div style="margin-top:6px"><button class="link-btn" data-action="locate-event" data-event-id="${esc(ev.id)}">定位到对话</button></div>
         </div>`).join('') : '<div class="drawer-item muted">没有待澄清事项。</div>'}
-    </div>
-    <div class="drawer-section"><h4>上下文监控</h4>
+    </details>
+    <details class="drawer-section"><summary>上下文监控</summary><div id="context-section">
       ${state.contextMonitor ? `
         <div class="small-text muted" style="margin-bottom:6px">本轮注入 ${state.contextMonitor.injected.length} 条</div>
         ${state.contextMonitor.injected.map((c) => `<div class="drawer-item">${esc(c.text)}
@@ -2661,7 +2712,7 @@ function drawerHtml() {
           <div class="muted" style="margin-top:4px">${esc(c.reason)}</div></div>`).join('') || '<div class="drawer-item muted">无。</div>'}
         <div style="margin-top:6px"><button class="link-btn" data-action="ctx-refresh">刷新</button></div>`
         : '<div class="drawer-item muted">加载中… <button class="link-btn" data-action="ctx-refresh">刷新</button></div>'}
-    </div>`;
+    </div></details>`;
 }
 
 async function loadContextMonitor() {
@@ -2674,8 +2725,19 @@ async function loadContextMonitor() {
   try {
     const data = await request;
     if (selection === threadSelection && selection.contextRequest === request) {
-      state.contextMonitor = data;
-      if (state.detailsOpen && state.view === 'chat') renderChat();
+      state.contextMonitor = {
+        ...data,
+        injected: Array.isArray(data.injected) ? data.injected : [],
+        not_recalled: Array.isArray(data.not_recalled) ? data.not_recalled : [],
+      };
+      if (state.detailsOpen && state.view === 'chat') {
+        const monitor = document.getElementById('context-section');
+        if (monitor) {
+          const temp = document.createElement('template');
+          temp.innerHTML = drawerHtml();
+          monitor.replaceChildren(...temp.content.querySelector('#context-section').childNodes);
+        }
+      }
     }
   } catch (_) { /* 等待后续刷新 */ }
 }
@@ -2720,13 +2782,23 @@ function renderMemory() {
   if (active === 'graph') {
     const graph = root.querySelector('.graph-page');
     if (graph && graph.dataset.project === String(state.projectId)) {
+      graph.querySelector('.filter-count').textContent = Number(!!state.graphKind) + Number(state.graphStatus !== 'active');
+      const activeFilter = graph.querySelector('.graph-filters :focus');
       graph.querySelector('.graph-filters').innerHTML = graphFiltersHtml();
+      if (activeFilter) {
+        const items = [...graph.querySelectorAll('.graph-filters button')];
+        const match = items.find(node => node.dataset.action === activeFilter.dataset.action &&
+          node.dataset.kind === activeFilter.dataset.kind && node.dataset.status === activeFilter.dataset.status &&
+          node.dataset.scope === activeFilter.dataset.scope);
+        (match || graph.querySelector('summary')).focus({preventScroll:true});
+      }
       graph.querySelector('.graph-body').innerHTML = memoryGraphHtml();
     } else {
       root.innerHTML = head + nav + `<div class="graph-page" data-project="${esc(state.projectId)}">
         <div class="graph-toolbar">
           <input type="search" id="graph-query" class="mem-search" aria-label="搜索节点" placeholder="搜索节点" value="${esc(state.graphQuery)}">
-          <div class="graph-filters">${graphFiltersHtml()}</div>
+          <details class="graph-options"><summary class="btn small">筛选 <span class="filter-count">${Number(!!state.graphKind) + Number(state.graphStatus !== 'active')}</span></summary>
+            <div class="graph-filters">${graphFiltersHtml()}</div></details>
         </div><div class="graph-body">${memoryGraphHtml()}</div></div>`;
     }
     return;
@@ -3455,12 +3527,13 @@ function renderReport() {
   if (state.view !== 'report') return;
   const root = document.getElementById('view-report');
   const p = currentProject();
+  if (root.querySelector('.run-list')?.dataset.project !== String(p?.id) && document.querySelector('.report-history-body')) closeAllModals();
+  rememberReportPosition(root);
   if (!p) { root.innerHTML = '<div class="empty-tip">请先在左侧工作区添加项目。</div>'; return; }
   const busy = reportSubmissions.get(p.id)?.busy;
   const preview = state.reportPreview?.pid === p.id && state.reportPreview.start === state.reportStart &&
     state.reportPreview.end === state.reportEnd ? state.reportPreview : null;
   const previewData = preview?.data;
-  const scroll = root.querySelector('.page-scroll')?.scrollTop ?? 0;
   const runItems = state.runs.map((r) => `
     <div class="run-item ${r.id === state.selectedRunId ? 'active' : ''}">
       <button class="run-select" data-action="report-select-run" data-id="${esc(r.id)}"
@@ -3496,11 +3569,12 @@ function renderReport() {
         </div>` : ''}
       </div>
       <div class="report-body">
-        <div class="card run-list"><h3>历史周报</h3>${runItems || '<div class="empty-tip small-text">本项目还没有周报</div>'}</div>
-        <div class="card run-detail">${renderRunDetail()}</div>
+        <button class="btn history-trigger" data-action="report-history" aria-controls="report-history">历史周报（${state.runs.length}）</button>
+        <div class="card run-list" id="report-history" data-project="${esc(p.id)}"><h3>历史周报</h3>${runItems || '<div class="empty-tip small-text">本项目还没有周报</div>'}</div>
+        <div class="card run-detail" tabindex="-1" aria-label="周报正文">${renderRunDetail()}</div>
       </div>
     </div>`;
-  root.querySelector('.page-scroll').scrollTop = scroll;
+  restoreReportPosition(root, p.id, state.selectedRunId);
   if (state.reportFocusRef) {
     const ref = root.querySelector(`[data-ref-id="${CSS.escape(state.reportFocusRef)}"]`);
     if (ref) {
@@ -3618,10 +3692,10 @@ function modelAdviceHtml() {
 function renderModel() {
   const root = document.getElementById('view-model');
   const st = state.modelStatus;
-  const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const dark = document.documentElement.style.colorScheme === 'dark';
   const configured = st && st.configured;
   const check = state.modelCheckTarget === currentModelKey() ? state.modelCheck : null;
-  const recentText = check
+  const recentText = state.modelChecking ? '正在检查连接…' : !configured ? '请先配置模型与服务' : check
     ? (check.ok ? `最近检查：连接正常（${check.latency_ms != null ? check.latency_ms + ' ms' : '延迟未知'}）` : `最近检查：连接失败（${ERROR_ZH[check.error && check.error.code] || (check.error && check.error.code) || '未知'}）`)
     : '最近检查：尚未检查';
   const providers = (st && st.providers) || state.providers || [];
@@ -3644,7 +3718,7 @@ function renderModel() {
     <div class="page-scroll"><div class="page-col model-grid">
       <div class="card">
         <h3 style="margin:0 0 6px;font-size:14px">当前模式</h3>
-        <p class="small-text muted" style="margin:4px 0;line-height:1.7">跟随系统（Windows 应用模式）。当前为${dark ? '深色' : '浅色'}主题；切换系统主题时仅改变样式，草稿、选中、滚动与打开的详情保持不变。</p>
+        <p class="small-text muted" style="margin:4px 0;line-height:1.7">${state.prefs.theme === 'system' ? '跟随系统' : '手动指定'} · ${annieTheme.palettes[state.prefs.palette][0]}。当前为${dark ? '深色' : '浅色'}主题；切换系统主题时仅改变样式，草稿、选中、滚动与打开的详情保持不变。</p>
         <div class="kv"><span class="k">本地后端</span><span class="v">${state.backendRestarting
           ? '<span class="badge amber">重启中</span>' : state.backendAlive
             ? '<span class="badge green">在线</span>' : '<span class="badge red">离线</span>'}</span></div>
@@ -4258,6 +4332,7 @@ function svgDonut(cached, fresh) {
 function renderUsage() {
   if (state.view !== 'usage') return;
   const root = document.getElementById('view-usage');
+  const usageScroll = root.querySelector('.page-scroll')?.scrollTop || 0;
   const u = state.usage;
   const totals = u.day.reduce((a, b) => ({
     calls: a.calls + b.calls, total: a.total + b.total, seconds: a.seconds + b.seconds,
@@ -4288,9 +4363,9 @@ function renderUsage() {
   const priceRows = priceModels.map((m) => {
     const pr = (u.prices || {})[m] || {};
     return `<div class="model-row">
-      <span class="price-model">${esc(m)}</span>
-      <input type="text" data-price-model="${esc(m)}" data-price-field="input_per_m" value="${pr.input_per_m == null ? '' : esc(pr.input_per_m)}" placeholder="输入 / 百万 tok">
-      <input type="text" data-price-model="${esc(m)}" data-price-field="output_per_m" value="${pr.output_per_m == null ? '' : esc(pr.output_per_m)}" placeholder="输出 / 百万 tok">
+      <span class="price-model" title="${esc(m)}">${esc(m)}</span>
+      <input type="text" data-price-model="${esc(m)}" aria-label="${esc(m)} 每百万输入 Token 价格" data-price-field="input_per_m" value="${pr.input_per_m == null ? '' : esc(pr.input_per_m)}" placeholder="输入 / 百万 tok">
+      <input type="text" data-price-model="${esc(m)}" aria-label="${esc(m)} 每百万输出 Token 价格" data-price-field="output_per_m" value="${pr.output_per_m == null ? '' : esc(pr.output_per_m)}" placeholder="输出 / 百万 tok">
     </div>`;
   }).join('');
   root.innerHTML = `
@@ -4300,8 +4375,7 @@ function renderUsage() {
       <div class="card report-controls">
         <label class="field"><span>开始日期（可空）</span><input type="date" data-change="usage-from" value="${esc(u.from)}"></label>
         <label class="field"><span>结束日期（可空）</span><input type="date" data-change="usage-to" value="${esc(u.to)}"></label>
-        <span class="small-text muted">合计 ${fmtNum(totals.calls)} 次调用 · ${fmtNum(totals.total)} tok · ${esc(totals.seconds.toFixed(1))}s${totals.hasCost ? ` · 估算 ¥${totals.cost.toFixed(4)}` : ' · 未配置单价，不显示金额'}</span>
-        <span class="small-text muted">输入缓存命中率 ${hitRate == null ? '未报告' : hitRate + '%'} · 计量覆盖 ${coverage}%</span>
+        ${usageOverview(totals, hitRate, coverage)}
       </div>
       <div class="card"><h3 style="margin:0 0 8px;font-size:14px">按日堆叠（输入/缓存/输出）</h3>${svgStackedDay(u.day)}</div>
       <div class="card"><h3 style="margin:0 0 8px;font-size:14px">按模型</h3>${svgModelBars(u.model)}</div>
@@ -4322,6 +4396,7 @@ function renderUsage() {
         <p class="small-text muted" style="margin:8px 0 0">未配置单价的模型不显示金额；配置后汇总与按模型图显示估算费用。</p>
       </div>
     </div></div>`;
+  root.querySelector('.page-scroll').scrollTop = usageScroll;
 }
 
 async function savePrices() {
@@ -4348,7 +4423,7 @@ async function savePrices() {
 
 function persistPrefs() {
   try { localStorage.setItem('annie.prefs', JSON.stringify(state.prefs)); } catch (_) { /* 忽略 */ }
-  if (BRIDGE && BRIDGE.setPreferences) BRIDGE.setPreferences(state.prefs).catch(() => {});
+  if (BRIDGE && BRIDGE.setPreferences) BRIDGE.setPreferences(state.prefs).catch(() => toast('偏好保存失败，仅本次生效', 'error'));
 }
 
 function loadPrefs() {
@@ -4360,7 +4435,9 @@ function loadPrefs() {
 
 function applyPrefs() {
   const p = state.prefs;
-  document.documentElement.dataset.theme = p.theme || 'system';
+  Object.assign(p, annieTheme.normalize(p));
+  applyColors(p);
+  document.documentElement.dataset.theme = p.theme;
   const scale = Number(p.fontScale) || 1;
   document.documentElement.style.setProperty('--font-scale', String(scale));
   document.body.style.zoom = scale === 1 ? '' : String(scale);
@@ -4527,7 +4604,7 @@ document.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 document.addEventListener('keydown', (e) => {
-  if (e.target.matches('.graph-node') && (e.key === 'Enter' || e.key === ' ')) {
+  if (e.target.matches?.('.graph-node') && (e.key === 'Enter' || e.key === ' ')) {
     e.preventDefault();
     actions['graph-node'](e.target);
   }
@@ -4673,6 +4750,7 @@ function renderSettings() {
         ${['system', 'light', 'dark'].map((t) =>
           `<button class="btn small ${p.theme === t ? 'primary' : ''}" data-action="set-theme" data-theme="${t}">${t === 'system' ? '跟随系统' : t === 'light' ? '浅色' : '深色'}</button>`).join('')}
       </div>
+      ${appearanceHtml(p)}
       <div class="settings-row"><span>字号</span>
         ${[['1', '标准'], ['1.1', '较大'], ['0.92', '较小']].map(([v, l]) =>
           `<button class="btn small ${String(p.fontScale) === v ? 'primary' : ''}" data-action="set-font" data-scale="${v}">${l}</button>`).join('')}
@@ -4807,16 +4885,32 @@ function renderSettings() {
       <div class="config-actions"><button class="btn" data-action="open-data">打开数据目录</button></div>
     </div>`;
   }
+  const previousFocus = root.contains(document.activeElement) ? document.activeElement : null;
   root.innerHTML = `<div class="page-head"><h2>设置</h2><span class="spacer"></span></div>
     <div class="settings-layout"><div class="settings-nav">${nav}</div>
     <div class="settings-body" data-section="${esc(section)}" tabindex="0" aria-label="设置内容">${body}</div></div>`;
   root.querySelector('.settings-body').scrollTop = scrollTop;
+  if (previousFocus?.classList.contains('settings-nav-item')) {
+    root.querySelector('.settings-nav-item.active')?.focus({preventScroll:true});
+  }
 }
 
 
 const POPOVER_ACTIONS = new Set(['chat-overflow', 'plus-menu', 'popup-menu']);
 
 const actions = {
+  'report-history': () => {
+    const list = document.querySelector('#view-report .run-list');
+    pushModal('历史周报', '<div class="report-history-body">' + list.innerHTML + '</div>');
+    const menu = document.querySelector('.report-history-body');
+    menu.querySelectorAll('.run-more,h3').forEach(node => node.remove());
+    menu.closest('.modal-card').classList.add('history-drawer');
+    menu.closest('.modal-body').scrollTop = reportPositions.get(state.projectId + ':history') || 0;
+    menu.querySelector('.run-select[aria-pressed=true]')?.focus({preventScroll:true});
+  },
+  'toggle-scheme': el => changeAppearance({
+    theme: document.documentElement.style.colorScheme === 'dark' ? 'light' : 'dark'
+  }, el),
   'project-brief': async () => {
     const pid = state.projectId;
     if (!pid) return;
@@ -4838,12 +4932,22 @@ const actions = {
   'add-project': () => openAddProject(),
   'choose-dir': () => chooseDirectory(),
   'submit-project': () => submitProject(),
-  'toggle-sidebar': () => { state.sidebarOpen = !state.sidebarOpen; applyResponsive(); },
+  'toggle-sidebar': () => {
+    if (state.focusMode) { toggleReading(); return; }
+    changeLayout(() => {
+      state.sidebarOpen = !state.sidebarOpen;
+      if (document.body.classList.contains('narrow') && state.sidebarOpen) state.detailsOpen = false;
+      applyResponsive();
+    });
+    if (document.body.classList.contains('sidebar-open')) document.querySelector('#sidebar button:enabled')?.focus();
+    else document.querySelector('[data-action="toggle-sidebar"]').focus();
+  },
   'popup-menu': (el) => {
     if (BRIDGE && BRIDGE.popupMenu) BRIDGE.popupMenu(el.dataset.menu);
     else toast('菜单仅在桌面应用内可用', 'error');
   },
   'chat-overflow': (el) => showPopover(el, [
+    { label: state.focusMode ? '退出专注' : '进入专注', action:'reading-mode', icon: icon('chat',14) },
     { label: '重命名当前会话', action: 'rename-thread', data: { id: state.threadId }, icon: icon('doc', 14) },
     { label: '删除当前会话', action: 'delete-thread', data: { id: state.threadId }, icon: icon('x', 14) },
     { label: '刷新会话', action: 'refresh-thread', icon: icon('refresh', 14) },
@@ -4861,14 +4965,18 @@ const actions = {
     renderChat();
   },
   'toggle-turn-memory': () => {
+    if (composerFiles.get(draftKey())?.length) { toast('移除全部附件后可切换记忆'); return; }
     state.skipTurnMemory = !state.skipTurnMemory;
     state.composerFocused = true;
     renderChat();
   },
   'plus-menu': (el) => showPopover(el, [
+    ...(document.getElementById('chat-page').classList.contains('mini')
+      ? [{label:'思考程度 · ' + thinkingLabel(), action:'thinking-open'}] : []),
     { label: '添加文本附件', action: 'choose-composer-files', icon: icon('doc', 14) },
-    { label: state.skipTurnMemory ? '恢复本轮记忆写入' : '本轮不写入长期记忆',
-      action: 'toggle-turn-memory', icon: icon('db', 14) },
+    ...(!composerFiles.get(draftKey())?.length ? [{
+      label: state.skipTurnMemory ? '恢复本轮记忆写入' : '本轮不写入长期记忆',
+      action: 'toggle-turn-memory', icon: icon('db', 14) }] : []),
     { label: '打开项目记忆', action: 'nav', view: 'memory', icon: icon('db', 14) },
     { label: '生成周报', action: 'nav', view: 'report', icon: icon('doc', 14) },
     { label: '添加项目', action: 'add-project', icon: icon('addproj', 14) },
@@ -4877,14 +4985,13 @@ const actions = {
     try { await refreshThread(); await loadThreads(); toast('会话已刷新', 'success'); }
     catch (err) { handleApiError(err); }
   },
-  'toggle-details': () => {
-    state.detailsOpen = !state.detailsOpen;
-    renderChat();
-    if (state.detailsOpen) loadContextMonitor();
-    else {
-      const btn = document.getElementById('details-toggle');
-      if (btn) btn.focus();
-    }
+  'toggle-details': toggleProjectPanel,
+  'reading-mode': toggleReading,
+  'pin-details': el => {
+    const pinned = state.prefs.panelPinned = !state.prefs.panelPinned;
+    el.setAttribute('aria-pressed', String(pinned));
+    el.textContent = pinned ? '取消固定' : '固定面板';
+    persistPrefs();
   },
   'chat-tab': (el) => {
     const tab = el.dataset.tab;
@@ -4958,11 +5065,17 @@ const actions = {
     state.composerFocused = true;
     renderChat();
   },
+  'task-followup': el => {
+    const task = projectTasks(state.memories).find(t => String(t.id) === el.dataset.id && t.value.status === 'blocked');
+    if (!task) return;
+    if (document.querySelector('.overlay-open')) toggleProjectPanel();
+    actions['quick-prompt']({dataset:{prompt:'帮我起草一条消息，跟进「' + task.value.title + '」的阻塞原因和预计解决时间。'}});
+  },
   'quick-prompt': (el) => {
     const input = document.getElementById('composer-input');
     if (!input) return;
     const prompt = el.dataset.prompt;
-    input.value = input.value ? input.value.trimEnd() + '\n' + prompt : prompt;
+    input.value = input.value ? input.value + '\n' + prompt : prompt;
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
@@ -4982,6 +5095,7 @@ const actions = {
     if (document.body.classList.contains('narrow')) { state.sidebarOpen = false; applyResponsive(); }
   },
   'new-thread': async () => {
+    if (!state.projectId) return;
     try {
       switchView('chat');
       const t = await createThread();
@@ -5146,7 +5260,13 @@ const actions = {
     if (state.memFilter === 'archived' && !state.memoriesArchived) loadArchivedMemories();
     else renderMemory();
   },
-  'mem-add-focus': (el) => openMemoryEditor(el),
+  'mem-add-focus': el => {
+    if (el.closest('#details-drawer')) {
+      openProjectTasks('all');
+      el = document.querySelector('#view-memory [data-action="mem-add-focus"]');
+    }
+    if (el) openMemoryEditor(el);
+  },
   'mem-add-cancel': () => closeMemoryEditor(),
   'mem-add-discard': () => closeMemoryEditor(true),
   'mem-add-scope': (el) => { state.memAdd.scope = el.dataset.scope; renderMemoryEditor(); },
@@ -5169,7 +5289,15 @@ const actions = {
     if (content && await copyText(content)) toast('已复制周报', 'success');
     else toast('无法复制周报', 'error');
   },
-  'report-select-run': (el) => selectRun(Number(el.dataset.id)).catch(handleApiError),
+  'report-select-run': el => {
+    const history = el.closest('.report-history-body');
+    if (history) {
+      reportPositions.set(state.projectId + ':history', history.closest('.modal-body').scrollTop);
+      closeAllModals();
+    }
+    selectRun(Number(el.dataset.id)).catch(handleApiError);
+    if (history) document.querySelector('#view-report .run-detail')?.focus({preventScroll:true});
+  },
   'report-retry': (el) => retryRun(Number(el.dataset.runId)),
   'report-open-file': () => openReportFile(),
   'report-show-folder': () => showReportInFolder(),
@@ -5217,8 +5345,11 @@ const actions = {
   },
   'ctx-refresh': () => loadContextMonitor(),
   'settings-section': (el) => { state.settingsSection = el.dataset.section; renderSettings(); },
-  'set-theme': (el) => { state.prefs.theme = el.dataset.theme; persistPrefs(); applyPrefs(); renderSettings(); },
-  'set-font': (el) => { state.prefs.fontScale = Number(el.dataset.scale); persistPrefs(); applyPrefs(); renderSettings(); },
+  'set-theme': el => changeAppearance({theme:el.dataset.theme}, el),
+  'set-font': el => changeAppearance({fontScale:Number(el.dataset.scale)}, el),
+  'set-palette': el => changeAppearance({palette:el.dataset.palette}, el),
+  'reduce-motion': el => changeAppearance({reduceMotion:!state.prefs.reduceMotion}, el),
+  'reset-appearance': el => changeAppearance({theme:'system',palette:'violet',fontScale:1,reduceMotion:false}, el),
   'toggle-pref': (el) => {
     const k = el.dataset.key;
     if (k === 'streaming') {
@@ -5247,7 +5378,7 @@ const actions = {
   'learning-retry': (el) => retryLearning(Number(el.dataset.id)),
   'onboarding-settings': () => { state.onboardingDismissed = true; switchView('settings'); },
   'picker-open': (el) => showGlobalModelPicker(el),
-  'thinking-open': (el) => showThinkingPicker(el),
+  'thinking-open': el => showThinkingPicker(el.isConnected ? el : document.querySelector('.plus-btn')),
   'thinking-select': (el) => { setThinking(el.dataset.level); closePopover(); },
   'picker-select': (el) => { closePopover(); chooseGlobalModel(el.dataset.provider, el.dataset.model); },
   'provider-new': () => openProviderVendorPicker(),
@@ -5442,6 +5573,21 @@ document.addEventListener('focusout', (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (document.getElementById('workspace-search').open) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  trapPanelKeys(e);
+  if (popoverOpen() && ['ArrowDown','ArrowUp','Tab'].includes(e.key)) {
+    e.preventDefault();
+    const choices = [...document.querySelectorAll('#popover-root button:enabled')];
+    const delta = e.key === 'ArrowUp' || e.shiftKey ? -1 : 1;
+    choices[(choices.indexOf(document.activeElement) + delta + choices.length) % choices.length]?.focus();
+    return;
+  }
+  if (e.key === 'Escape' && popoverOpen()) {
+    closePopover();
+    popoverTrigger?.focus();
+    e.preventDefault();
+    return;
+  }
   if (modalStack.length && e.key === 'Escape') {
     if (modalStack.length > 1) popModal();
     else actions['modal-close']();
@@ -5449,7 +5595,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (modalStack.length && e.key === 'Tab') {
-    const controls = [...document.querySelectorAll('#modal-root :is(button, input, select, textarea, a[href]):not([disabled])')]
+    const controls = [...document.querySelectorAll('#modal-root :is(button, input, select, textarea, a[href],summary):not([disabled])')]
       .filter(el => el.getClientRects().length);
     const first = controls[0], last = controls.at(-1);
     if (first && (!controls.includes(document.activeElement) ||
@@ -5485,14 +5631,15 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
-    if (popoverOpen()) { closePopover(); return; }
-    if (state.detailsOpen) {
-      state.detailsOpen = false;
-      renderChat();
-      const btn = document.getElementById('details-toggle');
-      if (btn) btn.focus();
+    if (state.view === 'memory' && document.querySelector('.graph-options[open]')) {
+      const filters = document.querySelector('.graph-options[open]');
+      filters.open = false;
+      filters.querySelector('summary').focus();
       return;
     }
+    if (document.body.classList.contains('sidebar-open')) { actions['toggle-sidebar'](); return; }
+    if (state.view === 'chat' && state.focusMode && document.getElementById('reading-toggle')) { toggleReading(); return; }
+    if (state.view === 'chat' && state.detailsOpen && document.getElementById('details-toggle')) { toggleProjectPanel(); return; }
     if (modalStack.length) closeAllModals();
   }
 });
@@ -5592,6 +5739,7 @@ async function init() {
     if (prefs) { state.prefs = { ...state.prefs, ...prefs }; applyPrefs(); }
   }
   try {
+    state.detailsOpen = state.prefs.panelPinned && !document.body.classList.contains('narrow');
     await loadProjects();
     try { state.memViewByProject = JSON.parse(localStorage.getItem('annie.memoryViews') || '{}') || {}; }
     catch (_) { state.memViewByProject = {}; }

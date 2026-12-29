@@ -94,7 +94,7 @@ function taskListHtml() {
   const blocked = tasks.filter(t => t.value.status === 'blocked');
   const done = tasks.filter(t => t.value.status === 'done').length;
   const rank = t => t.id === focusId ? 0 : t.value.status === 'done' ? 2 : 1;
-  const visible = (state.taskFilter === 'blocked' ? blocked : [...tasks]).sort((a, b) =>
+  const visible = (state.taskFilter === 'all' ? [...tasks] : tasks.filter(t => t.value.status === state.taskFilter)).sort((a, b) =>
     rank(a) - rank(b) || (b.valid_from || 0) - (a.valid_from || 0));
   const rows = visible.map(task => {
     const { status, title, due_on, completed_on } = task.value;
@@ -129,10 +129,12 @@ function taskListHtml() {
     </div>
     <div class="task-filters" aria-label="筛选任务">
       <button class="chip" data-action="task-filter" data-filter="all" aria-pressed="${state.taskFilter === 'all'}">全部任务 <span>${tasks.length}</span></button>
+      ${['todo','doing','done'].map(status => `<button class="chip" data-action="task-filter" data-filter="${status}"
+        aria-pressed="${state.taskFilter === status}">${esc(TASK_STATUS_ZH[status])} <span>${tasks.filter(t => t.value.status === status).length}</span></button>`).join('')}
       <button class="chip" data-action="task-filter" data-filter="blocked" aria-pressed="${state.taskFilter === 'blocked'}">阻塞 <span>${blocked.length}</span></button>
     </div>
-    ${rows ? `<ul class="task-list">${rows}</ul>` : `<div class="empty-tip">${state.taskFilter === 'blocked'
-      ? '当前没有阻塞项。 <button class="link-btn" data-action="task-filter" data-filter="all">查看全部任务</button>'
+    ${rows ? `<ul class="task-list">${rows}</ul>` : `<div class="empty-tip">${state.taskFilter !== 'all'
+      ? '当前筛选下没有任务。 <button class="link-btn" data-action="task-filter" data-filter="all">查看全部任务</button>'
       : '还没有任务。 <button class="link-btn" data-action="mem-add-focus" data-kind="task">添加任务</button>'}</div>`}
   </section>`;
 }

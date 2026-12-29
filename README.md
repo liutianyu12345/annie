@@ -7,7 +7,7 @@
 <p align="center"><i>跨会话接续项目进度，让每一次更新都有来源</i></p>
 
 <p align="center">
-  <a href="#"><img src="https://img.shields.io/badge/source-0.2.7-brightgreen" alt="source 0.2.7"></a>
+  <a href="#"><img src="https://img.shields.io/badge/source-0.2.8-brightgreen" alt="source 0.2.8"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-orange" alt="license MIT"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="python 3.11+"></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/electron-33-9cf" alt="electron 33"></a>

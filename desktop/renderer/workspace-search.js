@@ -6,7 +6,7 @@ function createWorkspaceSearch({ dialog, api, esc, icon, navigate }) {
   let selected = 0;
   let results = [];
   let projectId = null;
-  let input, list;
+  let input, list, project;
 
   function cancel() {
     clearTimeout(timer);
@@ -72,6 +72,12 @@ function createWorkspaceSearch({ dialog, api, esc, icon, navigate }) {
     input.removeAttribute('aria-activedescendant');
     const q = input.value.trim();
     list.innerHTML = `<div class="tree-empty">${q ? '正在搜索…' : '输入项目名、会话标题或消息内容'}</div>`;
+    if (!q && !composing) {
+      show([{ name:'新会话', command:'new-thread', context:'快捷操作' },
+        { name:'打开项目记忆', command:'memory', context:'快捷操作' },
+        { name:'打开项目周报', command:'report', context:'快捷操作' }].filter(item => project || item.command === 'memory'), '');
+      return;
+    }
     if (q && !composing) timer = setTimeout(() => search(q), 180);
   }
 
@@ -79,7 +85,9 @@ function createWorkspaceSearch({ dialog, api, esc, icon, navigate }) {
     const result = results[index];
     if (!result) return;
     dialog.close();
-    navigate(result);
+    if (result.command === 'new-thread') actions['new-thread']();
+    else if (result.command) actions.nav({dataset:{view:result.command}});
+    else navigate(result);
   }
 
   dialog.addEventListener('close', cancel);
@@ -97,7 +105,8 @@ function createWorkspaceSearch({ dialog, api, esc, icon, navigate }) {
     }
   });
 
-  return function open(project) {
+  return function open(current) {
+    project = current;
     if (dialog.open) { input.focus(); return; }
     projectId = null;
     dialog.innerHTML = `<div class="search-inner">

@@ -1,0 +1,106 @@
+{
+  "regress-R1-chat-initial": {
+    "options": [
+      "CSV 导出",
+      "PDF 导出"
+    ],
+    "question": true
+  },
+  "regress-R10-retry-extraction": {
+    "anchored": true,
+    "onlyExtraction": true,
+    "sameMessages": true,
+    "errorCleared": true,
+    "calls": true
+  },
+  "regress-R11-lost-response-and-switch": {
+    "dropped": true,
+    "noResend": true,
+    "noFailure": true,
+    "latest": true,
+    "calls": true
+  },
+  "regress-R12-review-and-delete-thread": {
+    "section": true,
+    "approved": true,
+    "deleted": true,
+    "menu": true,
+    "noErrorToast": true,
+    "goneFromTree": true
+  },
+  "regress-R13-memory-settings-search-cite": {
+    "filters": 5,
+    "addForm": true,
+    "archived": true,
+    "modelInline": true,
+    "usageInline": true,
+    "reportInline": true,
+    "highlight": true,
+    "crossProject": true,
+    "citeButton": true,
+    "focused": true
+  },
+  "regress-R14-delete-project": {
+    "created": true,
+    "menu": true,
+    "confirm": true,
+    "noErrorToast": true,
+    "goneFromTree": true
+  },
+  "regress-R15-graph-thinking-run-edit": {
+    "nodes": 6,
+    "nodeDetail": true,
+    "canRelate": true,
+    "relationAdded": true,
+    "relationRemoved": true,
+    "thinkingDefault": true,
+    "modelPicker": true,
+    "collapsed": true,
+    "expandedAgain": true,
+    "runsMenu": true,
+    "renamed": true,
+    "edited": true,
+    "deleted": true
+  },
+  "regress-R2-clarify-reply": {
+    "focusIsCsv": true,
+    "origResolved": true,
+    "replyLinked": true
+  },
+  "regress-R3-trace-tab": {
+    "traceEntries": 3
+  },
+  "regress-R4-details-drawer": {
+    "drawerFocus": true
+  },
+  "regress-R5-memory-view": {
+    "rows": 4,
+    "historyOpen": true
+  },
+  "regress-R6-report-generate": {
+    "succeeded": true,
+    "citations": true,
+    "reusedRun": false
+  },
+  "regress-R7-model-check": {
+    "showsModel": true,
+    "checkFinished": true,
+    "okShown": true
+  },
+  "regress-R8-retry-same-request": {
+    "failed": true,
+    "retried": true,
+    "anchored": true,
+    "appliedOnce": true,
+    "sameRequest": true
+  },
+  "regress-R9-empty-extraction": {
+    "processing": true,
+    "hasUsage": true,
+    "hasSource": true,
+    "refreshFailed": true,
+    "noFailure": true,
+    "noopTrace": true,
+    "persisted": true
+  }
+}

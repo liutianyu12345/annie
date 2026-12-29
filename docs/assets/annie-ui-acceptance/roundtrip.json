@@ -1,0 +1,233 @@
+{
+  "baseline": {
+    "version": "0.2.7",
+    "history": [
+      [
+        1,
+        "Alpha",
+        1,
+        [
+          [
+            1,
+            "user",
+            "你好 Alpha"
+          ],
+          [
+            2,
+            "assistant",
+            "收到。"
+          ]
+        ],
+        true
+      ],
+      [
+        2,
+        "Beta",
+        2,
+        [
+          [
+            3,
+            "user",
+            "你好 Beta"
+          ],
+          [
+            4,
+            "assistant",
+            "收到。"
+          ]
+        ],
+        true
+      ]
+    ],
+    "projects": [
+      [
+        1,
+        "Alpha"
+      ],
+      [
+        2,
+        "Beta"
+      ]
+    ],
+    "send": "ctrl_enter",
+    "font": 1.1,
+    "theme": "dark",
+    "external": 0,
+    "local": "file:",
+    "ready": true
+  },
+  "upgrade": {
+    "version": "0.2.8",
+    "history": [
+      [
+        1,
+        "Alpha",
+        1,
+        [
+          [
+            1,
+            "user",
+            "你好 Alpha"
+          ],
+          [
+            2,
+            "assistant",
+            "收到。"
+          ]
+        ],
+        true
+      ],
+      [
+        2,
+        "Beta",
+        2,
+        [
+          [
+            3,
+            "user",
+            "你好 Beta"
+          ],
+          [
+            4,
+            "assistant",
+            "收到。"
+          ]
+        ],
+        true
+      ]
+    ],
+    "projects": [
+      [
+        1,
+        "Alpha"
+      ],
+      [
+        2,
+        "Beta"
+      ]
+    ],
+    "send": "ctrl_enter",
+    "font": 1.1,
+    "theme": "dark",
+    "palette": "teal",
+    "external": 0,
+    "local": "file:",
+    "ready": true
+  },
+  "restart": {
+    "version": "0.2.8",
+    "history": [
+      [
+        1,
+        "Alpha",
+        1,
+        [
+          [
+            1,
+            "user",
+            "你好 Alpha"
+          ],
+          [
+            2,
+            "assistant",
+            "收到。"
+          ]
+        ],
+        true
+      ],
+      [
+        2,
+        "Beta",
+        2,
+        [
+          [
+            3,
+            "user",
+            "你好 Beta"
+          ],
+          [
+            4,
+            "assistant",
+            "收到。"
+          ]
+        ],
+        true
+      ]
+    ],
+    "projects": [
+      [
+        1,
+        "Alpha"
+      ],
+      [
+        2,
+        "Beta"
+      ]
+    ],
+    "send": "ctrl_enter",
+    "font": 1.1,
+    "theme": "dark",
+    "palette": "teal",
+    "external": 0,
+    "local": "file:",
+    "ready": true
+  },
+  "rollback": {
+    "version": "0.2.7",
+    "history": [
+      [
+        1,
+        "Alpha",
+        1,
+        [
+          [
+            1,
+            "user",
+            "你好 Alpha"
+          ],
+          [
+            2,
+            "assistant",
+            "收到。"
+          ]
+        ],
+        true
+      ],
+      [
+        2,
+        "Beta",
+        2,
+        [
+          [
+            3,
+            "user",
+            "你好 Beta"
+          ],
+          [
+            4,
+            "assistant",
+            "收到。"
+          ]
+        ],
+        true
+      ]
+    ],
+    "projects": [
+      [
+        1,
+        "Alpha"
+      ],
+      [
+        2,
+        "Beta"
+      ]
+    ],
+    "send": "ctrl_enter",
+    "font": 1.1,
+    "theme": "dark",
+    "palette": "teal",
+    "external": 0,
+    "local": "file:",
+    "ready": true
+  }
+}

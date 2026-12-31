@@ -13,7 +13,7 @@ function renderSidebar() {
       const threads = state.threads;
       const rows = threads.map((t) => `
         <div class="tree-session ${t.id === state.threadId ? 'active' : ''}" data-action="select-thread" data-id="${esc(t.id)}" role="button" tabindex="0" title="${esc(t.title || t.preview || '新会话')}">
-          <span class="t">${esc(t.title || t.preview || '新会话')}</span>
+          ${icon('chat',16)}<span class="t">${esc(t.title || t.preview || '新会话')}</span>
           <span class="tree-time">${esc(fmtRelative(t.last_message_at || t.created_at))}</span>
           <button class="thread-more" data-action="thread-more" data-id="${esc(t.id)}" data-popover aria-label="会话操作" title="会话操作">⋯</button>
         </div>`).join('');
@@ -30,20 +30,23 @@ function renderSidebar() {
   const connection = modelConnectionStatus();
   root.innerHTML = `
     <div class="brand"><img src="${MASCOT}" alt=""><span class="brand-name">安妮 <small>ANNIE</small></span></div>
-    <button class="new-thread-btn" data-action="new-thread" ${state.projectId ? '' : 'disabled'}>${icon('plus', 15)} 新会话</button>
+    <button class="new-thread-btn" data-action="new-thread" ${state.projectId ? '' : 'disabled'}>${uiIcon('compose')} 新会话 <span aria-hidden="true">＋</span></button>
     <nav class="side-nav" aria-label="功能导航">
       <button class="side-nav-item" data-action="ws-search-toggle" aria-keyshortcuts="Control+k">${icon('search', 16)} 搜索工作区 <kbd>Ctrl K</kbd></button>
-      ${state.projectId ? `<button class="side-nav-item" data-action="project-brief">${icon('doc', 15)} 今日简报</button>` : ''}
-      <button class="side-nav-item ${state.view === 'memory' ? 'active' : ''}" data-action="nav" data-view="memory" data-nav-view="memory">${icon('db', 15)} 项目记忆</button>
+      ${state.projectId ? `<button class="side-nav-item" data-action="project-brief">${uiIcon('sun')} 今日简报</button>` : ''}
+      <button class="side-nav-item ${state.view === 'memory' ? 'active' : ''}" data-action="nav" data-view="memory" data-nav-view="memory">${uiIcon('layers')} 项目记忆</button>
       ${state.reviewPending ? `<button class="side-nav-item" data-action="mem-review-all">${icon('clock', 15)} 待审核 <span class="badge amber nav-badge">${state.reviewPending}</span></button>` : ''}
       <button class="side-nav-item ${state.view === 'report' ? 'active' : ''}" data-action="nav" data-view="report" data-nav-view="report">${icon('doc', 15)} 项目周报</button>
-      <button class="side-nav-item ${state.view === 'usage' ? 'active' : ''}" data-action="nav" data-view="usage" data-nav-view="usage">${icon('chart', 15)} 用量统计</button>
     </nav>
     <div class="ws-head"><span class="ws-title">工作区</span>
       <button class="ws-icon-btn" data-action="add-project" aria-label="添加项目" title="添加项目">${icon('addproj', 15)}</button>
     </div>
     <div class="ws-tree">${tree || '<div class="tree-empty">添加项目后，会话会显示在这里。</div>'}</div>
     <div class="ws-foot">
+      <button class="side-nav-item usage-shortcut ${state.view === 'usage' ? 'active' : ''}" data-action="nav" data-view="usage" data-nav-view="usage">${icon('chart', 15)} 用量统计</button>
+      <button class="model-entry service-entry" data-action="nav" data-view="config">
+        ${uiIcon('layers',16)} 模型服务
+      </button>
       <div class="backend-line"><span class="dot ${state.backendAlive && !state.backendRestarting ? '' : 'bad'}"></span>${state.backendRestarting ? '本地后端重启中' : state.backendAlive ? '本地后端在线' : '本地后端离线'}</div>
       <button class="model-entry ${state.view === 'settings' ? 'active' : ''}" data-action="nav" data-view="settings">
         ${icon('settings', 15)} 设置

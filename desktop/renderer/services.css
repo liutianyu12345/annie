@@ -1,0 +1,120 @@
+/* 模型服务列表与编辑器 */
+#view-config { background: var(--canvas); container: services / inline-size; }
+#view-config .page-scroll { padding: 0; overflow: auto; flex: 1; min-height: 0; scrollbar-gutter: stable both-edges; }
+#view-config .service-editor { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.config-top { display: flex; flex: none; gap: 14px; align-items: center; min-height: 72px; padding: 12px 3vw; border-bottom: 1px solid var(--divider); }
+#view-config h2,#view-config h3 { margin: 0; font-weight: 650; color: var(--text); }
+#view-config h2 { font-size: 21px; flex: 1; }
+#view-config h3 { font-size: 18px; }
+#view-config .btn { border-radius: 10px; padding: 8px 14px; font-size: 14px; min-height: 37px; gap: 7px; }
+#view-config .primary { min-width: 106px; }
+#view-config :is(.services,.service-form) { width: min(880px,100% - 64px); margin-inline: auto; padding: 34px 0 45px; }
+#view-config .model-current { display: flex; gap: 15px; align-items: center; padding: 21px 24px; border: 1px solid color-mix(in srgb,var(--primary) 14%,var(--divider)); border-radius: 20px; background: linear-gradient(105deg,var(--selected-bg),var(--panel)); }
+#view-config .model-current div:nth-child(2) { min-width: 0; overflow-wrap: anywhere; }
+#view-config .model-current .btn { margin-left: auto; flex: none; }
+#view-config .model-current h3 { margin-top: 4px; font-size: 19px; }
+#view-config .service-icon { display: grid; place-items: center; width: 46px; height: 46px; flex: none; background: var(--selected-bg); color: var(--primary); border-radius: 14px; font-size: 22px; font-weight: 600; }
+#view-config .model-current .service-icon { color: var(--primary); background: var(--panel); }
+#view-config .service-heading, #view-config .form-heading { display: flex; align-items: center; gap: 12px; margin: 36px 0 16px; flex-wrap: wrap; }
+#view-config .service-heading h3,#view-config .form-heading h3 { margin-right: auto; }
+#view-config h3 small { font-size: 14px; font-weight: 400; margin-left: 6px; }
+#view-config :is(.service-form section,.provider-row,.role-presets,.provider-empty) {
+  background: var(--panel); border: 1px solid var(--divider); border-radius: 18px;
+  box-shadow: 0 2px 5px var(--shadow); padding: 23px 26px; margin: 0 0 18px; color: var(--text);
+}
+#view-config .provider-row { display: block; }
+#view-config .provider-info { display: flex; align-items: center; gap: 15px; flex-wrap: wrap; }
+.service-name { display: flex; flex: 1 1 200px; flex-wrap: wrap; gap: 6px 10px; align-items: center; min-width: 0; overflow-wrap: anywhere; }
+.provider-url { width: 100%; font-size: 14px; color: var(--muted); }
+#view-config .service-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+#view-config .service-actions .btn { background: transparent; font-size: 14px; padding: 5px 10px; border-color: transparent; }
+#view-config .service-actions .btn:is(:hover,:focus-visible) { background: var(--hover); }
+#view-config .service-actions .btn:first-child { border: 1px solid var(--divider); }
+#view-config .service-actions .btn.danger:not(:hover) { color: var(--muted); }
+.provider-active,.provider-status { font-size: 13px; color: var(--muted); }
+.provider-active { background: var(--selected-bg); color: var(--primary); padding: 3px 8px; border-radius: 7px; }
+.provider-status[data-enabled=true] { color: var(--ok-text); }
+.provider-status::before { display: inline-block; content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; margin: 0 6px 2px 0; }
+.model-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin: 18px 0 0; border-top: 1px solid var(--divider); padding-top: 15px; }
+.model-chips > span { padding: 5px 10px; border-radius: 7px; font-size: 13px; background: var(--side); overflow-wrap: anywhere; }
+.model-chips small { margin-left: auto; }
+#view-config :is(small,.role-presets p,.service-help,.provider-empty) { font-size: 13px; line-height: 1.6; color: var(--muted); }
+#view-config .role-presets { margin-top: 30px; }
+#view-config .role-presets p { margin: 4px 0 20px; }
+.provider-result { margin-top: 10px; color: var(--err-text); font-size: 14px; }
+.provider-result.ok { color: var(--ok-text); }
+.service-help { display: block; text-align: center; }
+.config-back { width: 36px; height: 36px; border: 1px solid var(--divider); background: var(--panel); border-radius: 10px; font-size: 21px; color: var(--muted); }
+.config-back:hover { color: var(--primary); background: var(--selected-bg); }
+.provider-switch { display: inline-flex; gap: 10px; align-items: center; font-size: 15px; cursor: pointer; position: relative; }
+.provider-switch input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.provider-switch i { display: flex; padding: 3px; height: 24px; width: 41px; background: var(--control-border); border-radius: 16px; }
+.provider-switch i::before { content: ''; border-radius: 50%; width: 18px; height: 18px; background: var(--canvas); }
+.provider-switch input:checked + i { background: var(--primary); justify-content: flex-end; }
+.provider-switch input:focus-visible + i { outline: 2px solid var(--primary); outline-offset: 3px; }
+#view-config .form-heading { margin-top: 0; margin-bottom: 20px; }
+#view-config .form-heading label { width: auto; min-width: 0; white-space: nowrap; display: flex; gap: 10px; align-items: center; color: var(--muted); font-size: 14px; }
+#view-config .form-heading select[data-change="provider-template"] {
+  flex: none; min-width: 0; width: clamp(112px,25cqi,162px); height: 36px;
+  padding: 0 12px; font-size: 14px;
+}
+#view-config .service-form { padding-block: 26px 8px; }
+#view-config :is(.service-pair,.role-fields) { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+#view-config .service-form section { padding: 23px 26px 19px; }
+#view-config .service-form section > .field { margin-top: 17px; }
+#view-config .field { margin: 0; display:flex; flex-direction: column; gap: 6px; min-width: 0; }
+#view-config .field > span { color: var(--text); font-size: 15px; font-weight: 500; }
+#view-config .field small { font-weight: 400; }
+#view-config :is(input:not([type=checkbox]),select) {
+  border: 1px solid var(--control-border); border-radius: 10px; background: var(--canvas);
+  color: var(--text); font-size: 15px; padding: 9px 13px; width: 100%; min-width: 0; height: 43px; text-overflow: ellipsis;
+}
+#view-config input:disabled { color: var(--muted); background: var(--side); }
+#view-config :is(input:not([type=checkbox]),select):focus { outline: 0; border-color: var(--primary); box-shadow: 0 0 0 3px var(--selected-bg); }
+#view-config .service-editor .model-inventory .btn { color: var(--primary); background: var(--selected-bg); font-size: 14px; border: 0; }
+#view-config .service-editor .model-inventory .btn.danger { padding: 6px; background: none; color: var(--muted); }
+#view-config .service-editor .model-inventory .btn.danger:enabled:hover { background: var(--err-bg); color: var(--err-text); }
+#view-config .model-row, #view-config .model-columns { display: grid; grid-template-columns: 1.3fr 1fr .9fr 32px; gap: 10px; margin: 0 0 10px; align-items: center; }
+#view-config .model-columns { font-size: 14px; }
+#view-config .model-row input { width: 100%; min-width: 0; }
+.provider-footer { display: flex; justify-content: flex-end; align-items: center; flex: none; gap: 12px; padding: 14px 3vw; border-top: 1px solid var(--divider); background: var(--panel); }
+#view-config .provider-footer button { padding-inline: 26px; height: 42px; }
+#view-config [role=alert] { margin-bottom: 14px; }
+.vendor-grid .vendor-card { border-radius: 14px; border: 1px solid var(--divider); padding: 15px; text-align: left; line-height: 1.6; }
+.vendor-grid .vendor-card:hover { color: var(--primary); border-color: var(--primary); background: var(--selected-bg); }
+@container services (max-width: 710px) {
+  #view-config :is(.services,.service-form) { width: calc(100% - 32px); padding-top: 16px; }
+  #view-config :is(.provider-row,.model-current,.service-form section,.role-presets) { padding: 15px; }
+  #view-config .provider-info { gap: 10px; }
+  #view-config .service-actions { margin-left: 0; }
+  #view-config .service-pair, #view-config .role-fields { grid-template-columns: minmax(0,1fr); }
+  #view-config .model-row { grid-template-columns: 1fr 1fr 32px; }
+  #view-config .model-row input:first-child { grid-column: 1/3; }
+  #view-config .model-row button { grid-column: 3; grid-row: 1; }
+  #view-config .model-row input:nth-child(3) { grid-column: 2/4; }
+  #view-config .model-columns { display: none; }
+  #view-config .model-current { gap: 10px; }
+}
+
+#view-config .service-form .error-card:focus { outline-color: var(--err-text); }
+#view-config .service-editor[aria-busy=true] .provider-footer .btn.primary { opacity: .72; }
+.vendor-grid .service-mark { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 11px; color: var(--primary); background: var(--selected-bg); font-size: 19px; margin-bottom: 8px; }
+.vendor-grid .vendor-card[data-template=custom] { border-color: var(--primary); }
+
+#view-config .model-row .btn.danger:disabled { visibility: hidden; }
+#view-config .model-current .btn { max-width: 100%; }
+#view-config .role-fields select { max-width: 100%; }
+@container services (max-width: 480px) {
+  #view-config .model-current { flex-wrap: wrap; }
+  #view-config .form-heading { gap: 8px; }
+  #view-config .form-heading label { gap: 6px; font-size: 13px; }
+  #view-config .config-top { gap: 8px; padding-inline: 15px; }
+  #view-config .config-top h2 { font-size: 17px; }
+  #view-config .model-current .btn { margin: 0 0 0 56px; }
+  #view-config .service-heading { gap: 6px; }
+  #view-config .service-heading h3 { width: 100%; }
+  #view-config .provider-switch { font-size: 13px; }
+  #view-config .model-row { grid-template-columns: minmax(0,1fr) auto; }
+  #view-config .model-row input:is(:nth-child(2),:nth-child(3)) { grid-column: 1/-1; }
+  #view-config .model-row button { grid-column: 2; }
+}

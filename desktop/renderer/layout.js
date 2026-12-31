@@ -39,40 +39,76 @@ function changeAppearance(patch, trigger) {
   }
 }
 
+function uiIcon(name, size = 20) {
+  const paths = {
+    trash: 'M4 7h16M9 4h6M6 7l1 14h10l1-14M10 11v6m4-6v6',
+    moon: 'M19 14a8 8 0 0 1-9-10 8.5 8.5 0 1 0 9 10ZM17 3v6m-3-3h6',
+    pane: 'M3 4h18v16H3zM15 4v16',
+    closePane: 'M3 4h18v16H3zM15 4v16M7 9l3 3-3 3',
+    up: 'M12 20V4M5 11l7-7 7 7',
+    compose: 'M13 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 3l-8 9-1 5 5-1 9-10-4-4Z',
+    clip: 'M9 16 17 8a2 2 0 0 0-3-3L4 15a4 4 0 0 0 6 6l11-11a6 6 0 0 0-8-8L3 12',
+    brain: 'M12 5a4 4 0 0 0-8 1 5 5 0 0 0-1 8 4 4 0 0 0 3 6 4 4 0 0 0 6-3V5a4 4 0 0 1 8 1 5 5 0 0 1 1 8 4 4 0 0 1-3 6 4 4 0 0 1-6-3M4 6q0 3 3 3M5 19q0-4 3-4M20 6q0 3-3 3M19 19q0-4-3-4',
+    layers: 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+    sun: 'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M7.5 12a4.5 4.5 0 1 0 9 0 4.5 4.5 0 1 0-9 0',
+    alert: 'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M12 7v6m0 3v.5',
+    check: 'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M7 12l3.5 3.5L17 9',
+  };
+  return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
+}
+
+function dueLabel(date) {
+  if (!date) return '';
+  const today = new Date();
+  if (date === fmtDateInput(today)) return '今天';
+  today.setDate(today.getDate() + 1);
+  return date === fmtDateInput(today) ? '明天' : date;
+}
+
 function taskPanelHtml() {
   const tasks = projectTasks(state.memories);
   const done = tasks.filter(t => t.value.status === 'done');
   const open = tasks.filter(t => t.value.status !== 'done');
   const blocked = open.filter(t => t.value.status === 'blocked');
-  const priority = state.memories?.items.find(t => t.kind === 'focus')?.value.task_id;
-  const list = items => items.map(t =>
-    `<button class="panel-task" data-action="mem-source" data-item-id="${esc(t.id)}">
-      <span>${priority === t.id ? '★ ' : ''}${esc(t.value.title)}</span><small class="${t.value.status === 'blocked' ? 'blocked' : ''}">${esc(TASK_STATUS_ZH[t.value.status] || '待办')}${t.value.due_on ? ' · ' + esc(t.value.due_on) : ''}</small>
-    </button>`).join('');
+  const list = items => items.map(t => {
+    const status = t.value.status;
+    const mark = status === 'blocked' ? uiIcon('alert') : status === 'done' ? uiIcon('check') : '<i class="task-circle"></i>';
+    const info = [TASK_STATUS_ZH[status] || '待办', dueLabel(t.value.due_on)].filter(Boolean).join(' · ');
+    return `<button class="panel-task" data-action="mem-source" data-item-id="${esc(t.id)}" data-status="${esc(status)}">
+      ${mark}<span>${esc(t.value.title)}</span>${status === 'done' ? '' : `<small class="${status === 'blocked' ? 'blocked' : ''}">${esc(info)}</small>`}
+    </button>`;
+  }).join('');
   if (!state.memories || state.taskLoadError) return taskListHtml();
-  return `<section class="drawer-section">
-    ${tasks.length ? `<div class="panel-ratio"><strong>${Math.round(100 * done.length / tasks.length)}%</strong> 已完成 ${done.length} / ${tasks.length} 项</div>
-      <progress aria-label="任务完成进度" value="${done.length}" max="${tasks.length}"></progress>
-      ${blocked.length ? `<button class="link-btn blocked" data-action="open-project-tasks" data-filter="blocked">⚠ ${blocked.length} 项阻塞</button>` : ''}
-      ${blocked.length && state.chatTab === 'chat' ? `<button class="link-btn panel-prompt" data-action="task-followup" data-id="${esc(blocked[0].id)}">起草跟进消息 ↵</button>` : ''}
+  return `<section class="drawer-section task-summary">
+    ${tasks.length ? `<div class="panel-ratio"><strong>${Math.round(100 * done.length / tasks.length)}<small>%</small></strong> 已完成 ${done.length} / ${tasks.length} 项</div>
+      <div class="progress-segments" role="progressbar" aria-label="任务完成进度" aria-valuenow="${done.length}" aria-valuemin="0" aria-valuemax="${tasks.length}">
+        ${tasks.map((_,i) => `<i class="${i<done.length?'filled':''}"></i>`).join('')}
+      </div>
       <h4>剩余任务</h4>${list([...blocked,...open.filter(t => t.value.status !== 'blocked')].slice(0,5)) || '全部完成'}
-      <button class="link-btn" data-action="open-project-tasks" data-filter="all">查看全部任务 →</button>
-      ${done.length ? '<h4>最近完成</h4>' + list(done.sort((a,b) => b.valid_from-a.valid_from).slice(0,3)) : ''}`
+      ${done.length ? '<h4>最近完成</h4>' + list(done.sort((a,b) => b.valid_from-a.valid_from).slice(0,2)) : ''}`
       : '<button class="btn" data-action="mem-add-focus" data-kind="task">添加任务</button>'}
       <button class="btn panel-report" data-action="nav" data-view="report">查看项目周报 ↗</button>
-    </section>`;
+    </section>
+    <details class="drawer-section project-tools">
+      <summary>更多任务操作</summary>
+      <button class="link-btn" data-action="open-project-tasks" data-filter="all">查看全部任务 →</button>
+      ${blocked.length && state.chatTab === 'chat' ? `<button class="link-btn panel-prompt" data-action="task-followup" data-id="${esc(blocked[0].id)}">起草跟进消息 ↵</button>` : ''}
+    </details>`;
 }
 
 function syncLayout() {
   const body = document.body;
   const page = document.getElementById('chat-page');
+  body.classList.toggle('chat-shell', state.view === 'chat' && !!page);
   const narrow = body.classList.contains('narrow');
   const sidebar = document.getElementById('sidebar');
   const appMain = document.getElementById('main');
   const focus = state.view === 'chat' && state.focusMode && !!page;
   body.classList.toggle('reading', focus);
   sidebar.inert = focus || (narrow && !state.sidebarOpen);
-  const sidebarButton = document.querySelector('[data-action="toggle-sidebar"]');
+  const sidebarButton = document.querySelector('#titlebar [data-action="toggle-sidebar"]');
+  const trigger = page?.querySelector('.sidebar-trigger');
+  trigger?.setAttribute('aria-expanded', String(state.sidebarOpen && !focus));
   sidebarButton.setAttribute('aria-expanded', String(state.sidebarOpen && !focus));
   appMain.inert = narrow && state.sidebarOpen && !focus;
   const title = document.getElementById('titlebar');
@@ -85,11 +121,13 @@ function syncLayout() {
   }
   document.getElementById('reading-toggle').setAttribute('aria-pressed', String(focus));
   const width = page.clientWidth;
+  const panelWidth = Math.min(328, Math.max(278, Math.round(width * .232)));
+  page.style.setProperty('--drawer-width', panelWidth + 'px');
   const docked = open && !narrow && width >= 880;
   drawer.querySelector('[data-action="pin-details"]').hidden = !docked;
   page.classList.toggle('docked', docked);
   page.classList.toggle('overlay-open', open && !docked);
-  const remaining = width - (docked ? 320 : 0);
+  const remaining = width - (docked ? panelWidth : 0);
   page.classList.toggle('tight', remaining < 560);
   page.classList.toggle('mini', remaining < 520);
   sidebar.inert = sidebar.inert || (open && !docked);
@@ -112,7 +150,11 @@ function changeLayout(change) {
   const box = state.view === 'chat' && document.getElementById('messages');
   const end = box && box.scrollHeight - box.scrollTop - box.clientHeight < 48;
   const top = box?.getBoundingClientRect().top;
-  const anchor = box && [...box.querySelectorAll('.msg')].find(m => m.getBoundingClientRect().bottom > top);
+  // 只检查可见列表前的元素，不遍历整段会话。
+  let anchor = box?.querySelector('.msg');
+  while (anchor && anchor.getBoundingClientRect().bottom <= top) {
+    anchor = anchor.nextElementSibling;
+  }
   const offset = anchor?.getBoundingClientRect().top - top;
   change();
   syncLayout();
@@ -123,6 +165,10 @@ function changeLayout(change) {
 function toggleReading() {
   changeLayout(() => {
     state.focusMode = !state.focusMode;
+    document.querySelectorAll('#messages .reply-context').forEach(el => {
+      if (state.focusMode) el.toggleAttribute('data-originally-open',el.open);
+      el.open = state.focusMode || el.hasAttribute('data-originally-open');
+    });
     document.getElementById('reading-toggle').textContent = state.focusMode ? '退出专注' : '专注';
   });
 }

@@ -1,7 +1,6 @@
 """安妮 ANNIE 布局锚点验收：1440×900 逻辑基准，DOM rect 真值 + 截图目检存档。
 
-基准（前端 UI 与交互重设计方案）：菜单 40，侧栏 248，会话头 60，
-正文与输入器最大宽度 760，进度摘要居中折叠。
+基准：标题栏与会话头合并，侧栏和正文宽度随视口缩放。
 用法：G:\\anaconda3\\python.exe tests/verify_layout.py [--size 1440x900]
 """
 from __future__ import annotations
@@ -30,7 +29,7 @@ PROBE_JS = """
   const head = document.querySelector('.chat-head');
   const comp = document.querySelector('.composer');
   const sum = document.querySelector('.chat-progress > summary');
-  const tab = document.querySelector('.chat-tabs-row');
+  const tab = document.querySelector('.chat-title');
   const col = document.querySelector('.msg-col');
   const cs = getComputedStyle(document.body);
   return {menu: r(tb), side: r(side), header: r(head), composer: r(comp),
@@ -79,17 +78,17 @@ def main():
     img = Image.open(out).convert("RGB")
     print(f"截图原始尺寸：{img.size}；主题：{'dark' if d['dark'] else 'light'}")
     rows = []
-    if d["menu"]:
-        rows.append(("菜单高", d["menu"]["height"], 40, 1))
-    if d["side"]:
-        rows.append(("侧栏宽", d["side"]["width"], 248, 1))
-    if not (d["header"] and d["tab"] and d["composer"] and d["messages"]):
-        raise RuntimeError("缺少会话布局锚点，请使用已有会话的测试库")
-    head, tabs, composer, column = (d[key] for key in ("header", "tab", "composer", "messages"))
-    rows.append(("会话头高", head["height"], 60, 2))
-    rows.append(("标签组居中", tabs["top"] + tabs["height"]/2, head["top"] + head["height"]/2, 2))
-    rows.append(("输入器宽", composer["width"], 760, 2))
-    rows.append(("消息列宽", column["width"], 760, 2))
+    if not all(d[k] for k in ('menu','side','header','tab','composer','messages')):
+        raise RuntimeError("请使用有对话历史的测试库进行布局测量")
+    head, title, composer, column = (d[key] for key in ("header", "tab", "composer", "messages"))
+    viewport = head["width"] + d["side"]["width"]
+    column_width = min(1000, viewport*.664)
+    rows.append(("独立菜单栏占高", d["menu"]["height"], 0, 1))
+    rows.append(("侧栏宽", d["side"]["width"], min(300,round(viewport*.198)) if viewport>=1180 else 216, 2))
+    rows.append(("会话头高", head["height"], min(88,max(66,viewport*.058)), 2))
+    rows.append(("标题居中", title["top"] + title["height"]/2, head["top"] + head["height"]/2, 2))
+    rows.append(("输入器宽", composer["width"], column_width, 2))
+    rows.append(("消息列宽", column["width"], column_width, 2))
     rows.append(("输入器对齐", composer["left"], column["left"], 8))
     if d["summary"] and d["summary"]["width"]:
         summary = d["summary"]

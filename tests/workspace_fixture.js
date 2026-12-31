@@ -90,6 +90,149 @@ async function exerciseWorkspace() {
   check(document.querySelector('.project-progress progress')?.value === 1, '完成数');
   check(document.body.scrollWidth <= innerWidth &&
     document.querySelector('.composer').getBoundingClientRect().bottom <= innerHeight, '输入区可见');
+  if (['proof-config','proof-form','config-narrow','config-behavior','config-edit','config-empty','config-vendors'].includes(view)) {
+    state.providers = [];
+    switchView('config');
+    await pause(120);
+    state.providers = [
+      {id:'openai',name:'OpenAI',enabled:true,has_key:true,key_masked:'sk-****91ad',base_url:'https://api.openai.com/v1',
+        models:[{id:'gpt-4o'},{id:'gpt-4o-mini'}]},
+      {id:'team',name:'团队推理服务',enabled:true,has_key:true,key_masked:'sk-****4d90',base_url:'https://models.example.com/v1',
+        models:[{id:'deepseek-chat'},{id:'deepseek-reasoner'}]}
+    ];
+    state.activeModel={provider_id:'openai',model_id:'gpt-4o'};
+    state.providersError='';
+    state.providerForm=null;
+    renderConfig();
+    const page = document.getElementById('view-config');
+    const click = action => page.querySelector('[data-action="'+action+'"]').click();
+    check(page.querySelectorAll('.provider-row').length===2 && page.querySelectorAll('[data-role]').length===4,'服务配置与角色');
+    if (view==='proof-config') return;
+    if (view==='config-empty') {
+      state.activeModel = null;
+      state.providers = [];
+      renderConfig();
+      check(page.querySelector('.provider-empty') && !page.querySelector('.provider-row'),'无模型服务');
+      return;
+    }
+    if (view==='config-edit') {
+      state.prefs.theme='dark';
+      state.prefs.palette='teal';
+      applyPrefs();
+      click('provider-edit');
+      check(page.querySelectorAll('.model-row').length===2 && page.querySelector('#pv-id').disabled,'深色编辑模型');
+      return;
+    }
+    click('provider-new');
+    const vendor = document.querySelector('#modal-root [data-template="custom"]');
+    check(vendor,'自定义服务入口');
+    if (view==='config-vendors') {
+      check(document.querySelectorAll('.vendor-grid button').length===6,'模型服务模板列表');
+      return;
+    }
+    vendor.click();
+    await pause(100);
+    check(page.querySelector('#pv-key')?.type==='password' && !modalStack.length,'创建服务表单');
+    const editor = page.querySelector('.service-editor .page-scroll');
+    const template = page.querySelector('[data-change=provider-template]');
+    const card = template.closest('section');
+    check(editor.scrollWidth <= editor.clientWidth+1 && template.getBoundingClientRect().right <= card.getBoundingClientRect().right-12,'服务模板与表单不得水平溢出');
+    const footer = page.querySelector('.provider-footer');
+    check(footer.getBoundingClientRect().bottom <= innerHeight+1,'底部保存按钮可达');
+    if (view==='config-behavior') {
+      click('provider-save');
+      check(page.querySelector('[role=alert]'),'缺少字段校验');
+      page.querySelector('#pv-key').value='test-secret';
+      click('provider-model-add');
+      check(page.querySelectorAll('.model-row').length===2 && page.querySelector('#pv-key').value==='test-secret' &&
+        !page.innerHTML.includes('test-secret'),'添加模型不丢失密钥');
+      click('provider-model-remove');
+      check(page.querySelectorAll('.model-row').length===1,'移除模型');
+      click('provider-cancel');
+      click('provider-edit');
+      check(page.querySelector('#pv-id').disabled && !page.querySelector('#pv-key').value,'编辑时不回填真实密钥');
+      // 只拦截本场景的请求，确认编辑时密钥留空不会覆盖服务端的值。
+      const originalFetch = window.fetch;
+      const submitted = [];
+      const services = state.providers;
+      window.fetch = async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path.startsWith('/api/providers') && init.method !== 'GET') {
+          submitted.push({path,method:init.method,payload:JSON.parse(init.body)});
+          return new Response(JSON.stringify({id:'test'}));
+        }
+        if (path==='/api/providers') return new Response(JSON.stringify({providers:services,active:state.activeModel}));
+        return originalFetch(url,init);
+      };
+      try {
+        click('provider-save');
+        await pause(75);
+        check(submitted.length===1 && submitted[0].method==='PUT' && !('api_key' in submitted[0].payload) &&
+          submitted[0].payload.models.length===2,'编辑保留原密钥与模型');
+        click('provider-new');
+        document.querySelector('#modal-root [data-template="custom"]').click();
+        for (const [selector,value] of Object.entries({'#pv-id':'local-server','#pv-name':'本地服务','#pv-key':'fake-example',
+          '#pv-url':'http://127.0.0.1:1234/v1','[data-model-field=id]':'local-model'})) page.querySelector(selector).value=value;
+        click('provider-save');
+        await pause(75);
+        check(submitted.length===2 && submitted[1].method==='POST' && submitted[1].payload.api_key==='fake-example' &&
+          submitted[1].payload.models[0].id==='local-model' && !state.providerForm,'新建自定义模型并保存');
+      } finally {
+        window.fetch=originalFetch;
+      }
+    }
+    return;
+  }
+  if (view.startsWith('proof-')) {
+    const drawer = view === 'proof-panel';
+    const reading = view === 'proof-reading';
+    state.prefs.palette = drawer ? 'teal' : 'violet';
+    state.prefs.theme = drawer ? 'dark' : 'light';
+    state.prefs.fontScale = 1;
+    state.sidebarOpen = !drawer;
+    state.focusMode = reading;
+    state.detailsOpen = drawer;
+    state.projects = [{id:1,name:'拾光笔记'}];
+    state.threads = [{id:3,title:'周五发布计划'},{id:5,title:'搜索体验优化'}];
+    state.memories = {items:['确认签名证书','安装与升级验证','修复搜索结果排序','整理本周更新说明',
+      '回归测试','整理需求','完成导航','确认版本'].map((title,i)=>({
+        id:i+1,kind:'task',version:1,valid_from:100-i,value:{title,status:i===0?'blocked':i===1?'todo':'done',
+          due_on:i<2?fmtDateInput(new Date(Date.now()+i*86400000)):null}
+      }))};
+    const time = new Date().setHours(10,26,0,0);
+    state.messages = [{id:1,role:'user',content:'按现在的进度，周五能发布吗？',created_at:time},
+      {id:2,role:'assistant',created_at:time,content:'**有机会按时发布。** 关键是今天拿到签名证书，给明天的安装验证留出时间。\n\n- 今天 确认签名证书的交付时间\n- 明早 验证全新安装和旧版升级'}];
+    state.turns = [{reply_message_id:2,receipts:['周五发布约定','安装包签名','安装验证'].map((text,i)=>({type:'memory',text,item_id:i+1,kind:'task'}))}];
+    state.activeModel = null;
+    state.composerDraft = '';
+    applyPrefs();
+    renderSidebar();
+    renderChat();
+    await pause(420);
+    const rect = sel => document.querySelector(sel).getBoundingClientRect();
+    const box = rect('.composer');
+    const title = document.querySelector('.thread-menu summary');
+    title.click();
+    check(title.parentElement.open && document.getElementById('reading-toggle') &&
+      document.querySelector('[data-tab="trace"]') && document.querySelector('[data-action="chat-overflow"]'),'标题菜单保留会话操作、处理记录和专注入口');
+    document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    check(!title.parentElement.open && document.activeElement === title,'标题菜单可退出且焦点归还');
+    title.blur();
+    const question = rect('.msg.user');
+    check(question.top >= rect('.chat-head').bottom - 1 && box.bottom <= innerHeight && document.body.scrollWidth <= innerWidth,'单轮会话完整可读');
+    if (reading) {
+      check(Math.abs(box.width-innerWidth*.685)<4 && Math.abs(box.left-(innerWidth-box.width)/2)<4 && rect('.reply-context').height > 42,
+        '专注模式居中宽度与展开记录 ' + [innerWidth,document.querySelector('#sidebar').clientWidth,document.querySelector('.composer').clientWidth,document.querySelector('#details-drawer').clientWidth]);
+    } else if (drawer) {
+      check(Math.abs(rect('#sidebar').width-innerWidth*.064)<2 && Math.abs(rect('#details-drawer').width-278)<2 &&
+        Math.abs(box.width-(innerWidth-rect('#sidebar').width-rect('#details-drawer').width-2*innerWidth*.027))<4 && document.querySelectorAll('.progress-segments .filled').length===6,'分栏与分段进度 ' + [innerWidth,document.querySelector('#sidebar').clientWidth,document.querySelector('.composer').clientWidth,document.querySelector('#details-drawer').clientWidth]);
+    } else {
+      check(Math.abs(box.width-Math.min(1000,innerWidth*.664))<4 && Math.abs(rect('#sidebar').width-Math.min(300,innerWidth*.198))<2,'双栏对话 ' + [innerWidth,document.querySelector('#sidebar').clientWidth,document.querySelector('.composer').clientWidth,document.querySelector('#details-drawer').clientWidth]);
+    }
+    check(document.querySelector('.reply-context') && document.querySelectorAll('.dated-line').length===2,'任务与记录');
+    check(!drawer || document.querySelector('.details-drawer').getBoundingClientRect().right<=innerWidth+1,'进度面板');
+    return;
+  }
   if (view === 'dark' || view === 'start') return;
   if (view === 'benchmark' || view === 'long-chat') {
     state.messages = Array.from({length:300}, (_, i) => ({
@@ -185,7 +328,11 @@ async function exerciseWorkspace() {
     field.dispatchEvent(new Event('input',{bubbles:true}));
     if (view === 'chat-review') return;
     document.getElementById('details-toggle').click();
-    document.querySelector('[data-action=task-followup]').click();
+    const extra = document.querySelector('details.project-tools');
+    extra.querySelector('summary').click();
+    const draft = extra.querySelector('[data-action=task-followup]');
+    check(draft.getClientRects().length,'更多操作可展开并操作');
+    draft.click();
     check(!state.sending && state.composerDraft.startsWith('今天确认依赖') && state.composerDraft.includes('补充测试'), '催办只追加草稿');
     check(!document.querySelector('.overlay-open'), '窄窗返回输入区');
     return;
@@ -211,7 +358,7 @@ async function exerciseWorkspace() {
     applyPrefs();
     const width = Math.round(innerWidth / state.prefs.fontScale);
     check(document.body.classList.contains('narrow') === (width < 860),'窄窗切换');
-    if (width >= 860) check(document.querySelector('#sidebar').clientWidth + 1 === (width >= 1180 ? 248 : 216),'导航宽度');
+    if (width >= 860) check(document.querySelector('#sidebar').clientWidth + 1 === (width >= 1180 ? Math.round(Math.min(300,width*.198)) : 216),'导航宽度 ' + [innerWidth,document.querySelector('#sidebar').clientWidth,document.querySelector('.composer').clientWidth,document.querySelector('#details-drawer').clientWidth]);
     for (const node of document.querySelectorAll('.chat-head,.composer-bar,.composer,.start-actions,.main')) {
       check(node.scrollWidth <= node.clientWidth + 2,'布局溢出 ' + node.className);
     }

@@ -995,7 +995,7 @@ async function loadModelConfig() {
     state.modelConfig = await BRIDGE.getModelConfig();
     renderSidebar();
     if (state.view === 'model') renderModel();
-    if (state.view === 'config') renderConfig();
+    if (state.view === 'config' && !state.providerForm) renderConfig();
   } catch (_) { /* 桥接不可用时忽略 */ }
 }
 
@@ -1933,7 +1933,7 @@ function renderCurrentView() {
 
 function applyResponsive() {
   const w = Math.round(window.innerWidth / (Number(state.prefs.fontScale) || 1));
-  document.body.style.setProperty('--side-w', w >= 1180 ? '248px' : '216px');
+  document.body.style.setProperty('--side-w', w >= 1180 ? Math.round(Math.min(300,w * .198)) + 'px' : '216px');
   const wasNarrow = document.body.classList.contains('narrow');
   document.body.classList.toggle('narrow', w < 860);
   if (wasNarrow !== (w < 860)) {
@@ -2118,7 +2118,10 @@ function receiptsHtmlFor(messageId) {
   const summary = [tasks ? `已更新 ${tasks} 项任务` : '',
     saved > tasks ? `已保存 ${saved - tasks} 条记忆` : '',
     pending ? `${pending} 项待审核` : ''].filter(Boolean).join(' · ');
-  return `<details class="turn-receipts"><summary>${esc(summary || '查看本轮记忆')}</summary>
+  const records = receipts.filter(r => r.type === 'memory' && r.item_id);
+  const labels = records.length ? '上下文记录 ' + records.length + ' 条' : summary || '查看本轮记忆';
+  return `<details class="turn-receipts reply-context" ${state.focusMode ? 'open' : ''}>
+    <summary title="${esc(summary)}">${uiIcon('layers',18)} ${esc(labels)} ${icon('chevdown',14)}</summary>
     <div class="receipts">${receipts.map((r, i) => {
     const scope = r.scope === 'personal' ? '个人跨会话' : '本项目跨会话';
     const label = r.type === 'review' ? '待审核'
@@ -2128,7 +2131,7 @@ function receiptsHtmlFor(messageId) {
       : r.type === 'review' ? '待审核' : r.type === 'noop' ? '记忆' : '项目记忆';
     return `<button class="receipt-chip ${r.type}" data-action="receipt-open"
         data-turn-id="${esc(turn.id)}" data-index="${i}">
-        <span class="receipt-dot"></span>${esc(label)}
+        <span class="receipt-dot"></span>${esc(r.type === 'memory' ? r.text || label : label)}
         <span class="receipt-scope">${esc(scope)}</span>
         <span class="badge gray">${esc(badge)}</span></button>`;
   }).join('')}</div></details>`;
@@ -2265,7 +2268,10 @@ function focusSummaryHtml() {
   const done = tasks.filter(task => task.value.status === 'done').length;
   const blocked = tasks.filter(task => task.value.status === 'blocked').length;
   return `<details class="chat-progress" ${threadSelection.progressOpen ? 'open' : ''}>
-    <summary>已完成 ${done} / ${tasks.length} 项${blocked ? '　⚠ ' + blocked + ' 项阻塞' : ''}</summary>
+    <summary><svg class="completion-ring" viewBox="0 0 20 20" aria-hidden="true">
+      <circle cx="10" cy="10" r="8" fill="none" stroke="var(--divider)" stroke-width="3"/>
+      <circle cx="10" cy="10" r="8" fill="none" stroke="var(--primary)" stroke-width="3" pathLength="${tasks.length}" stroke-dasharray="${done} ${tasks.length}" transform="rotate(-90 10 10)"/></svg>已完成 ${done} / ${tasks.length}
+      ${blocked ? `<span class="progress-warning">${uiIcon('alert')} ${blocked} 项阻塞</span>` : ''}${icon('chevdown',16)}</summary>
     <div class="focus-summary">
     <span class="focus-star">${icon('star', 18)}</span>
     <div class="focus-main">
@@ -2293,6 +2299,7 @@ function renderChat() {
     ? box.scrollTop : state.chatScrollTop;
   const follow = state.followBottom && (!threadSelection.loaded || state.prefs.followNew !== false);
   const title = sessionTitle();
+  document.body.classList.toggle('native-caption', Boolean(BRIDGE));
   const sendEnabled = !!p && !state.sending && !state.activeTurn && !!state.composerDraft.trim();
   if (!state.projects.length) {
     root.innerHTML = welcomeHtml();
@@ -2317,17 +2324,28 @@ function renderChat() {
   root.innerHTML = `
     <div class="chat-page" id="chat-page" data-project="${esc(state.projectId)}">
       <div class="chat-head">
-        <div class="chat-path">${icon('folder', 14)}<span class="path-name">${esc(p ? p.name : '未选择项目')}</span>
-          <span id="session-usage">${esc(threadUsageLabel())}</span></div>
-        <div class="chat-title-row">
-          <h1 class="chat-title" title="${esc(title)}">${esc(title)}</h1>
-          <button class="icon-btn quick-theme" data-action="toggle-scheme" aria-label="切换深浅色" title="切换深浅色">◐</button>
-          <button class="btn small" id="reading-toggle" data-action="reading-mode">${state.focusMode ? '退出专注' : '专注'}</button>
-          <button class="details-btn ${state.detailsOpen ? 'active' : ''}" data-action="toggle-details" id="details-toggle" aria-label="项目进度与详情" title="项目进度与详情" aria-controls="details-drawer">${icon('drawer', 15)} 项目进度</button>
-        </div>
-        <div class="chat-tabs-row" role="tablist">
+        <button class="icon-btn sidebar-trigger" data-action="toggle-sidebar" aria-label="切换侧栏" title="切换侧栏"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" stroke-width="1.3"/></svg></button>
+        <div class="chat-path"><span class="path-name">${esc(p ? p.name : '未选择项目')}</span></div>
+        <details class="thread-menu">
+          <summary title="会话菜单 · 专注、处理记录和会话操作" aria-label="会话菜单"><h1 class="chat-title" title="${esc(title)}">${esc(title)}</h1></summary>
+          <div class="thread-options">
+            <span id="session-usage">${esc(threadUsageLabel())}</span>
+            <div class="chat-tabs-row" role="tablist">
           <button class="tab ${state.chatTab === 'chat' ? 'active' : ''}" data-action="chat-tab" data-tab="chat" role="tab" aria-selected="${state.chatTab === 'chat'}">${icon('chat', 15)} 对话</button>
           <button class="tab ${state.chatTab === 'trace' ? 'active' : ''}" data-action="chat-tab" data-tab="trace" role="tab" aria-selected="${state.chatTab === 'trace'}">${icon('clock', 15)} 处理记录${state.events.length ? `<span class="tab-count">${state.events.length}</span>` : ''}</button>
+            </div>
+            <button class="btn small" id="reading-toggle" data-action="reading-mode">${state.focusMode ? '退出专注' : '专注'}</button>
+            <button class="btn small" data-action="chat-overflow" data-popover>会话操作</button>
+            <button class="btn small" data-action="nav" data-view="config">模型服务</button>
+            <button class="btn small" data-action="nav" data-view="usage">用量统计</button>
+            <button class="btn small" data-action="popup-menu" data-menu="app">应用菜单</button>
+            <button class="btn small" data-action="popup-menu" data-menu="edit">编辑菜单</button>
+          </div>
+        </details>
+        <div class="chat-title-row">
+          <button class="icon-btn quick-theme" data-action="toggle-scheme" aria-label="切换深浅色" title="切换深浅色">${uiIcon('moon')}</button>
+          <button class="details-btn ${state.detailsOpen ? 'active' : ''}" data-action="toggle-details" id="details-toggle" aria-label="项目进度与详情" title="项目进度与详情" aria-controls="details-drawer">${uiIcon('pane')} 项目进度</button>
+          <button class="leave-reading" data-action="reading-mode">${uiIcon('pane')} 退出专注</button>
         </div>
       </div>
       ${state.chatTab === 'chat' ? `
@@ -2338,7 +2356,7 @@ function renderChat() {
         <div class="composer-zone">
           <div class="composer">
             <textarea id="composer-input" class="composer-input" aria-label="消息内容" rows="2"
-              placeholder="${p ? '记录进度，或问问项目的下一步…' : '请先添加项目'}"
+              placeholder="${p ? '继续问安妮，或记录进展…' : '请先添加项目'}"
               ${p ? '' : 'disabled'}>${esc(state.composerDraft)}</textarea>
             <input id="composer-file-picker" type="file" class="hidden" multiple accept=".txt,.md,.markdown,.csv,.json">
             ${composerFilesHtml()}
@@ -2346,12 +2364,12 @@ function renderChat() {
               本轮只保留聊天记录。<button class="link-btn" data-action="toggle-turn-memory">恢复记忆写入</button>
             </div>` : ''}
             <div class="composer-bar">
-              <button class="memory-choice" data-action="toggle-turn-memory" aria-pressed="${!state.skipTurnMemory && !composerFiles.get(draftKey())?.length}" ${composerFiles.get(draftKey())?.length ? 'disabled' : ''}>${icon('db',14)}${composerFiles.get(draftKey())?.length || state.skipTurnMemory ? '本轮不记忆' : '记忆开启'}</button>
-              <button class="plus-btn" data-action="plus-menu" data-popover aria-label="工具菜单" title="工具菜单">＋</button>
-              <button class="model-picker" data-action="picker-open" data-popover aria-label="选择当前模型" title="全应用当前模型">${icon('target', 13)}<span class="m-name">${esc(activeModelLabel())}</span>${icon('chevdown', 12)}</button>
-              <button class="model-picker thinking-picker" data-action="thinking-open" data-popover aria-label="选择思考程度" title="思考程度（下一轮生效）">${esc(thinkingLabel())}${icon('chevdown', 12)}</button>
+              <button class="memory-choice" data-action="toggle-turn-memory" aria-pressed="${!state.skipTurnMemory && !composerFiles.get(draftKey())?.length}" ${composerFiles.get(draftKey())?.length ? 'disabled' : ''}>${uiIcon('brain')}${composerFiles.get(draftKey())?.length || state.skipTurnMemory ? '本轮不记忆' : '记忆开启'}</button>
+              <button class="plus-btn" data-action="plus-menu" data-popover aria-label="工具菜单" title="工具菜单">${uiIcon('clip')}</button>
+              <button class="model-picker" data-action="picker-open" data-popover aria-label="选择当前模型" title="全应用当前模型"><span class="m-name">${esc(activeModelLabel().replace('未配置模型','默认模型'))}</span>${icon('chevdown', 12)}</button>
+              <button class="model-picker thinking-picker" data-action="thinking-open" data-popover aria-label="选择思考程度" title="思考程度（下一轮生效）">${esc(thinkingLabel().replace('思考 · 模型默认','思考默认'))}${icon('chevdown', 12)}</button>
               <span class="kbd-hint">${state.settings.send_key === 'ctrl_enter' ? 'Ctrl+Enter 发送 · Enter 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
-              ${state.activeTurn ? `<button class="send-btn stop" data-action="stop-generation" aria-label="停止生成">停止 ■</button>` : `<button class="send-btn" data-action="send-message" aria-label="发送" ${sendEnabled ? '' : 'disabled'}>发送 ${icon('send', 14)}</button>`}
+              ${state.activeTurn ? `<button class="send-btn stop" data-action="stop-generation" aria-label="停止生成">停止 ■</button>` : `<button class="send-btn" data-action="send-message" aria-label="发送" title="发送消息" ${sendEnabled ? '' : 'disabled'}>${uiIcon('up')}</button>`}
             </div>
           </div>
         </div>
@@ -2360,9 +2378,9 @@ function renderChat() {
       <button class="new-msg-jump ${follow || state.chatTab !== 'chat' ? 'hidden' : ''}" id="new-msg-jump" data-action="jump-bottom">查看新消息 ↓</button>
       <div class="drawer-shade" data-action="toggle-details"></div>
       <div class="details-drawer ${state.detailsOpen ? 'open' : ''}" id="details-drawer" aria-label="项目详情" aria-hidden="${!state.detailsOpen}">
-        <div class="drawer-head">项目进度<span style="flex:1"></span>
-          <button class="btn small" data-action="pin-details" aria-pressed="${state.prefs.panelPinned}">${state.prefs.panelPinned ? '取消固定' : '固定面板'}</button>
-          <button class="icon-btn" data-action="toggle-details" aria-label="关闭详情">${icon('x')}</button></div>
+        <div class="drawer-head"><h3>项目进度</h3>
+          <button class="btn small" data-action="pin-details" title="固定或取消固定项目面板" aria-pressed="${state.prefs.panelPinned}">${state.prefs.panelPinned ? '取消固定' : '固定面板'}</button>
+          <button class="icon-btn" data-action="toggle-details" aria-label="关闭详情">${uiIcon('closePane')}</button></div>
         <div class="drawer-body">${state.detailsOpen ? drawerHtml() : ''}</div>
       </div>
     </div>`;
@@ -2412,6 +2430,24 @@ function updateComposerControls() {
   if (btn) btn.disabled = !(currentProject() && !state.sending && state.composerDraft.trim());
 }
 
+function replyContent(content) {
+  // 仅把有明确日期前缀的任务列表排成双列，保留原始 Markdown。
+  return mdToHtml(content).replace(/<li>(今天|明早|明天|后天|今晚|本周|下周)[：:　 ]+([^<]+)<\/li>/g,
+    '<li class="dated-line"><span>$1</span>$2</li>');
+}
+
+function replyNextStep(message) {
+  if (message !== state.messages.at(-1) || state.streaming || state.activeTurn) return '';
+  if (!state.memories || state.taskLoadError) return '';
+  const remaining = projectTasks(state.memories).filter(t => t.value.status !== 'done');
+  if (!remaining.length) return '';
+  const blocked = remaining.find(t => t.value.status === 'blocked');
+  return `<div class="reply-next">
+    <button class="link-btn next-tasks" data-action="open-project-tasks" data-filter="open">查看剩余任务 ↗</button>
+    ${blocked ? `<button class="link-btn next-draft" data-action="task-followup" data-id="${esc(blocked.id)}">帮我起草催办消息 ↵</button>` : ''}
+  </div>`;
+}
+
 function renderMessages() {
   if (!state.threadId) return '';
   const details = threadEventDetails();
@@ -2437,7 +2473,9 @@ function renderMessages() {
       html += `
         <div class="msg assistant" id="msg-${esc(m.id)}">
           <div class="annie-head"><img src="${MASCOT}" alt=""><span class="a-name">安妮</span><span class="a-time">${esc(fmtClock(m.created_at))}</span></div>
-          <div class="md-body">${mdToHtml(m.content)}</div>
+          ${receiptsHtmlFor(m.id)}
+          <div class="md-body">${replyContent(m.content)}</div>
+          ${replyNextStep(m)}
           <div class="msg-actions">
             <button class="msg-action-btn" data-action="copy-message" data-message-id="${esc(m.id)}" aria-label="复制回复" title="复制">${icon('copy', 14)}</button>
             <button class="link-btn" data-action="quote-message" data-message-id="${esc(m.id)}">引用</button>
@@ -2448,7 +2486,6 @@ function renderMessages() {
             ${item ? `<button class="link-btn" data-action="msg-source" data-event-id="${esc(item.event.id)}">来源</button>` : ''}
             ${state.prefs.showUsage ? usageHtmlFor(m.id) : ''}
           </div>
-          ${receiptsHtmlFor(m.id)}
         </div>`;
     }
     if (item && item.phase !== 'noop') html += eventRowHtml(item);
@@ -2682,12 +2719,12 @@ function drawerHtml() {
   const clarify = state.events.filter((e) => e.status === 'needs_clarification');
   return `
     ${taskPanelHtml()}
-    <div class="drawer-section"><h4>当前优先事项</h4>
+    <details class="drawer-section" ${focusPendingClarification() ? 'open' : ''}><summary>当前优先事项</summary>
       <div class="drawer-item">${focus ? esc(valueSummary('focus', focus.value)) : '（暂无记录）'}
         ${focusPendingClarification() ? '<span class="badge amber" style="margin-left:6px">待确认</span>' : ''}
         <div style="margin-top:6px"><button class="link-btn" data-action="nav" data-view="memory">打开项目记忆</button></div>
       </div>
-    </div>
+    </details>
     <details class="drawer-section"><summary>近期记忆变更</summary>
       ${recent.length ? recent.map((it) => `
         <div class="drawer-item">${kindBadge(it.kind)} ${esc(valueSummary(it.kind, it.value))}
@@ -3771,27 +3808,38 @@ function renderConfig() {
   const list = state.providers || [];
   const active = state.activeModel || {};
   const form = state.providerForm;
-  const rows = list.map((p) => `
-    <div class="card provider-row">
-      <div class="mem-main">
-        <div class="mem-title"><strong>${esc(p.name)}</strong><span class="badge gray">${esc(p.id)}</span>
-          ${p.enabled ? '<span class="badge green">启用</span>' : '<span class="badge gray">禁用</span>'}
-          ${active.provider_id === p.id ? '<span class="badge blue">当前</span>' : ''}</div>
-        <div class="mem-meta">${esc(p.base_url)} · ${p.has_key ? `密钥 <code>${esc(p.key_masked)}</code>` : '<span class="badge red">无密钥</span>'} · ${esc(p.models.length)} 个模型</div>
+  const rows = list.map(p => {
+    const selected = active.provider_id === p.id;
+    const result = state.providerTestResult?.id === p.id ? state.providerTestResult : null;
+    return `<article class="provider-row">
+      <div class="provider-info">
+        <div class="service-icon">${esc(p.name.slice(0,1).toUpperCase())}</div>
+        <div class="service-name"><h3>${esc(p.name)}</h3>
+          <span class="provider-status" data-enabled="${p.enabled}">${p.enabled ? '已启用' : '已停用'}</span>
+          ${selected ? '<span class="provider-active">当前使用</span>':''}
+          <div class="provider-url">${esc(p.base_url)}</div>
+        </div>
+        <div class="service-actions">
+          <button class="btn" data-action="provider-test" data-id="${esc(p.id)}">测试连接</button>
+          <button class="btn" data-action="provider-edit" data-id="${esc(p.id)}">${icon('edit',15)} 编辑</button>
+          <button class="btn" data-action="provider-toggle" data-id="${esc(p.id)}">${p.enabled ? '停用' : '启用'}</button>
+          <button class="btn danger" data-action="provider-delete" data-id="${esc(p.id)}" aria-label="删除服务 ${esc(p.name)}" title="删除服务">${uiIcon('trash',17)}</button>
+        </div>
       </div>
-      <div class="mem-actions">
-        <button class="btn small" data-action="provider-toggle" data-id="${esc(p.id)}">${p.enabled ? '禁用' : '启用'}</button>
-        <button class="btn small" data-action="provider-test" data-id="${esc(p.id)}">测试连接</button>
-        <button class="btn small" data-action="provider-edit" data-id="${esc(p.id)}">编辑</button>
-        <button class="btn small danger" data-action="provider-delete" data-id="${esc(p.id)}">删除</button>
-      </div>
-    </div>`).join('');
+      <div class="model-chips">${(p.models || []).slice(0,4).map(m => `<span>${esc(m.name || m.id)}</span>`).join('')}
+        ${(p.models || []).length > 4 ? `<button class="link-btn" data-action="provider-edit" data-id="${esc(p.id)}">另有 ${p.models.length-4} 个模型</button>` : ''}
+        <small>${p.has_key ? '密钥 ' + esc(p.key_masked) : '尚未填写密钥'}</small></div>
+      ${result ? `<div role="status" class="provider-result ${result.ok?'ok':'err'}">${result.ok ?
+        '连接正常' + (result.latency_ms==null ? '' : ' · '+esc(result.latency_ms)+' ms') :
+        '连接失败 · '+esc(ERROR_ZH[result.error?.code] || result.error?.message || '请检查配置')}</div>` : ''}
+    </article>`;
+  }).join('');
   const roleOptions = (role) => {
     const cur = (state.roles || {})[role];
     const opts = ['<option value="">继承当前模型</option>'];
     for (const p of list) {
       if (!p.enabled) continue;
-      for (const m of p.models) {
+      for (const m of p.models || []) {
         const val = `${p.id}|${m.id}`;
         const sel = cur && cur.provider_id === p.id && cur.model_id === m.id;
         opts.push(`<option value="${esc(val)}" ${sel ? 'selected' : ''}>${esc(p.name)} / ${esc(m.id)}</option>`);
@@ -3800,74 +3848,93 @@ function renderConfig() {
     return opts.join('');
   };
   const rolesCard = `
-    <div class="card">
-      <h3 style="margin:0 0 8px;font-size:14px">角色模型覆盖</h3>
+    <section class="role-presets">
+      <h3>按用途指定模型</h3>
+      <p>未单独指定的用途会使用当前模型。</p>
+      <div class="role-fields">
       ${['reply', 'judge', 'report_evidence', 'report_draft'].map((r) => `
-        <label class="field" style="margin-bottom:8px"><span>${esc(ROLE_ZH[r] || r)}（${esc(r)}）</span>
+        <label class="field"><span>${esc(ROLE_ZH[r] || r)}</span>
           <select data-change="role-set" data-role="${esc(r)}">${roleOptions(r)}</select></label>`).join('')}
-      <p class="small-text muted" style="margin:4px 0">缺省继承当前模型；选择「继承当前模型」即清除该角色覆盖。</p>
-    </div>`;
+      </div>
+    </section>`;
   const formCard = form ? `
-    <div class="card">
-      <h3 style="margin:0 0 8px;font-size:14px">${form.isNew ? '新建 Provider' : `编辑 Provider · ${esc(form.id)}`}</h3>
-      ${form.errors && form.errors.length ? `<div class="error-card" style="margin-bottom:10px"><div class="err-title">表单校验失败</div>${form.errors.map((e) => `<div class="err-detail">${esc(e)}</div>`).join('')}</div>` : ''}
-      <div class="config-form">
-        <label class="field"><span>模板</span>
-          <select data-change="provider-template">
+    <div class="service-editor">
+      <header class="config-top">
+        <button class="config-back" data-action="provider-cancel" aria-label="返回服务列表">←</button>
+        <h2>${form.isNew ? '添加模型服务' : '编辑模型服务'}</h2>
+        <label class="provider-switch"><input type="checkbox" id="pv-enabled" ${form.enabled ? 'checked' : ''}>
+          <i></i>启用服务</label>
+      </header>
+      <div class="page-scroll"><div class="service-form">
+        ${form.errors && form.errors.length ? `<div class="error-card" role="alert" tabindex="-1"><div class="err-title">表单校验失败</div>${form.errors.map((e) => `<div class="err-detail">${esc(e)}</div>`).join('')}</div>` : ''}
+        <section>
+          <div class="form-heading"><h3>连接信息</h3><label>服务模板<select data-change="provider-template">
             <option value="">自定义</option>
             ${Object.entries(state.templates || {}).map(([k, t]) => `<option value="${esc(k)}" ${form.template === k ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
-          </select></label>
-        <label class="field"><span>id（小写字母开头 slug，≤48）</span>
-          <input type="text" id="pv-id" value="${esc(form.id)}" ${form.isNew ? '' : 'disabled'}></label>
-        <label class="field"><span>名称（≤80）</span><input type="text" id="pv-name" value="${esc(form.name)}"></label>
-        <label class="field"><span>Base URL（http/https，不含凭据/查询/片段）</span>
-          <input type="text" id="pv-url" value="${esc(form.base_url)}"></label>
-        <label class="field"><span>API Key（${form.isNew ? '必填' : '留空保留已存密钥'}；保存后仅显掩码）</span>
-          <input type="password" id="pv-key" autocomplete="off" placeholder="${form.keyMasked ? `当前：${esc(form.keyMasked)}` : 'sk-…'}"></label>
-        <label class="field" style="flex-direction:row;align-items:center;gap:8px">
-          <input type="checkbox" id="pv-enabled" ${form.enabled ? 'checked' : ''} style="width:auto">
-          <span style="color:var(--text);font-size:13px">启用该 provider</span></label>
-        <div class="field"><span>模型列表（1..200；上下文窗口 1024..10000000）</span>
+          </select></label></div>
+          <div class="service-pair">
+            <label class="field"><span>服务名称</span><input type="text" id="pv-name" value="${esc(form.name)}" placeholder="例如，团队模型" maxlength="80"></label>
+            <label class="field"><span>服务 ID</span><input type="text" id="pv-id" value="${esc(form.id)}" placeholder="team-api" maxlength="48" ${form.isNew ? '' : 'disabled'}>
+              <small>${form.isNew ? '用小写字母开头，可含数字和连字符。' : '保存后服务 ID 固定。'}</small></label>
+          </div>
+          <label class="field"><span>接口地址 <small>Base URL</small></span>
+            <input type="url" id="pv-url" spellcheck="false" value="${esc(form.base_url)}" placeholder="https://api.example.com/v1">
+            <small>填写兼容 OpenAI 的服务根地址，去掉查询参数和凭据。</small>
+          </label>
+          <label class="field"><span>访问密钥 <small>API Key</small></span>
+            <input type="password" id="pv-key" autocomplete="off" spellcheck="false" placeholder="${form.keyMasked ? `保留当前密钥  ${esc(form.keyMasked)}` : '请输入 API Key'}">
+            <small>${form.hasSavedKey ? '留空即可沿用原密钥。' : ''}密钥由 Windows 加密保存在本机，仅当前用户可用。</small>
+          </label>
+        </section>
+        <section class="model-inventory">
+          <div class="form-heading"><h3>可用模型 <small>${form.models.length}</small></h3>
+            <button class="btn small" data-action="provider-model-add" ${form.models.length >= 200 ? 'disabled' : ''}>＋ 添加模型</button>
+          </div>
+          <div class="model-columns"><span>模型 ID</span><span>显示名称 · 选填</span><span>上下文窗口 · 选填</span></div>
           ${form.models.map((m, i) => `
             <div class="model-row">
-              <input type="text" data-model-field="id" data-index="${i}" value="${esc(m.id)}" placeholder="模型 id">
-              <input type="text" data-model-field="name" data-index="${i}" value="${esc(m.name || '')}" placeholder="显示名（可空）">
-              <input type="text" data-model-field="context_window" data-index="${i}" value="${m.context_window == null ? '' : esc(m.context_window)}" placeholder="上下文窗口">
-              <button class="btn small danger" data-action="provider-model-remove" data-index="${i}" aria-label="移除模型">×</button>
+              <input type="text" data-model-field="id" data-index="${i}" value="${esc(m.id)}" placeholder="例如 gpt-4o" aria-label="模型 ID" spellcheck="false">
+              <input type="text" data-model-field="name" data-index="${i}" value="${esc(m.name || '')}" placeholder="显示名称" aria-label="显示名称">
+              <input type="text" inputmode="numeric" data-model-field="context_window" data-index="${i}" value="${m.context_window == null ? '' : esc(m.context_window)}" placeholder="如 128000" aria-label="上下文窗口">
+              <button class="btn small danger" data-action="provider-model-remove" data-index="${i}" aria-label="移除模型" ${form.models.length===1 ? 'disabled':''}>${icon('x',16)}</button>
             </div>`).join('')}
-          <button class="btn small" data-action="provider-model-add">＋ 添加模型</button>
-        </div>
-      </div>
-      <div class="config-actions">
-        <button class="btn primary" data-action="provider-save">保存</button>
+          <small>模型 ID 与服务端保持一致。上下文窗口可填 1,024 至 10,000,000 之间的整数。</small>
+        </section>
+      </div></div>
+      <footer class="provider-footer">
         <button class="btn" data-action="provider-cancel">取消</button>
-      </div>
+        <button class="btn primary" data-action="provider-save">保存配置</button>
+      </footer>
     </div>` : '';
-  const testResult = state.providerTestResult ? `
-    <div class="card advice-card ${state.providerTestResult.ok ? 'ok' : 'err'}">
-      <h3>${state.providerTestResult.ok ? '✓ 连接正常' : '✗ 连接失败'} · ${esc(state.providerTestResult.id)}</h3>
-      <p>${state.providerTestResult.ok
-        ? `延迟：${esc(state.providerTestResult.latency_ms != null ? state.providerTestResult.latency_ms + ' ms' : '未知')}`
-        : esc(ERROR_ZH[state.providerTestResult.error && state.providerTestResult.error.code] || (state.providerTestResult.error && state.providerTestResult.error.message) || '未知错误')}</p>
-    </div>` : '';
+  if (form) {
+    root.innerHTML = formCard;
+    root.querySelector('.service-editor').inert = !!form.saving;
+    // 用 DOM 属性恢复输入，避免在 HTML 和错误信息中嵌入明文密钥。
+    const keyInput = root.querySelector('#pv-key');
+    keyInput.value = form.api_key || '';
+    const focus = root.querySelector('[role="alert"]') || root.querySelector('#pv-name');
+    focus.focus({preventScroll:true});
+    return;
+  }
   root.innerHTML = `
-    <div class="page-head"><h2>服务模型配置</h2><span class="muted">安妮 ANNIE</span>
-      <span class="spacer"></span><button class="btn small" data-action="nav" data-view="model">返回模型状态›</button></div>
-    <div class="page-scroll"><div class="page-col model-grid">
-      <div class="config-actions" style="margin:0">
-        <button class="btn primary" data-action="provider-new">＋ 新建 Provider</button>
+    <header class="config-top">
+      <h2>模型服务</h2><button class="btn" data-action="nav" data-view="model">模型状态 ${icon('chev',14)}</button>
+    </header>
+    <div class="page-scroll"><div class="services">
+      <div class="model-current">
+        <div class="service-icon">${uiIcon('layers',26)}</div>
+        <div><small>当前模型</small><h3>${esc(activeModelLabel())}</h3></div>
+        <button class="btn" data-action="picker-open" data-popover>选择模型 ${icon('chevdown',14)}</button>
+      </div>
+      <div class="service-heading">
+        <h3>模型服务商 <small>${list.length}</small></h3>
         <button class="btn" data-action="provider-import-env">从 .env 导入</button>
+        <button class="btn primary" data-action="provider-new">＋ 添加服务</button>
       </div>
-      ${rows || '<div class="empty-tip">尚未配置 provider。新建或从 .env 导入。</div>'}
-      ${testResult}
-      ${formCard}
+      ${state.providersError ? `<div class="error-card" role="alert">${esc(state.providersError)}</div>` : ''}
+      ${rows || '<div class="provider-empty">添加服务商并填写 API Key，即可使用自己的模型。</div>'}
       ${rolesCard}
-      <div class="card">
-        <p class="small-text muted" style="line-height:1.8;margin:4px 0">
-          密钥由后端 DPAPI 加密落盘（绑定当前 Windows 用户；换机/换用户需重新填写）。
-          API 与界面仅返回掩码（前3+****+末4），密钥不进提示词、日志或报告。<br>
-          「从 .env 导入」会把仓库根 .env 的三项配置导入为 custom provider；导入后后端不再读取 .env（文件保留）。</p>
-      </div>
+      <div class="service-help">导入后，应用会从本机加密配置读取服务信息，原 .env 文件会保留。</div>
     </div></div>`;
 }
 
@@ -3875,7 +3942,7 @@ function renderConfig() {
 
 function readProviderForm() {
   const form = state.providerForm;
-  if (!form) return null;
+  if (!form || !document.getElementById('pv-id')) return null;
   const val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
   form.id = val('pv-id');
   form.name = val('pv-name');
@@ -3899,17 +3966,18 @@ function readProviderForm() {
 
 function validateProviderForm(form, hasSavedKey) {
   const errors = [];
-  if (!/^[a-z][a-z0-9-]{0,47}$/.test(form.id || '')) errors.push('provider id 需为小写字母开头的 slug（≤48）');
-  if (!form.name || form.name.length > 80) errors.push('provider 名称必填且 ≤80 字');
+  if (!/^[a-z][a-z0-9-]{0,47}$/.test(form.id || '')) errors.push('服务 ID 必须以小写字母开头，只能使用小写字母、数字和连字符，最多 48 个字符。');
+  else if (form.isNew && state.providers?.some(p => p.id === form.id)) errors.push('此服务 ID 已使用，请更换 ID 或编辑已有服务。');
+  if (!form.name || form.name.length > 80) errors.push('请填写服务名称，最多 80 个字符。');
   try {
     const u = new URL(form.base_url);
     if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash) {
-      errors.push('base_url 需为 http/https 且不含凭据/查询/片段');
+      errors.push('请填写有效的 HTTP 或 HTTPS 接口地址，去掉凭据、查询参数和片段。');
     }
-  } catch (_) { errors.push('base_url 需为 http/https 且不含凭据/查询/片段'); }
-  if (!form.api_key && !hasSavedKey) errors.push('API Key 必填');
+  } catch (_) { errors.push('请填写有效的 HTTP 或 HTTPS 接口地址，去掉凭据、查询参数和片段。'); }
+  if (!form.api_key && !hasSavedKey) errors.push('请填写访问密钥。');
   const models = form.models || [];
-  if (!models.length || models.length > 200) errors.push('模型列表需 1..200 项');
+  if (!models.length || models.length > 200) errors.push('请配置 1 到 200 个模型。');
   const seen = new Set();
   for (const m of models) {
     if (!m.id || /\s/.test(m.id) || m.id.length > 128) errors.push(`模型 id 不合法：${m.id || '(空)'}`);
@@ -3924,10 +3992,11 @@ function validateProviderForm(form, hasSavedKey) {
 function openProviderVendorPicker() {
   const names = [['deepseek', 'DeepSeek'], ['openai', 'OpenAI'], ['kimi', 'Kimi'],
                  ['qwen', 'Qwen'], ['mimo', 'MiMo'], ['custom', '自定义兼容服务']];
-  pushModal('添加服务商 · 选择厂商', `
-    <p class="small-text muted">先选择厂商预设，再填写 API Key 与模型；可展开「高级」修改服务地址与名称。</p>
+  pushModal('选择模型服务商', `
+    <p class="small-text muted">选择预设以填入接口地址和模型，或添加自定义服务。</p>
     <div class="vendor-grid">
       ${names.map(([id, label]) => `<button class="card vendor-card" data-action="vendor-pick" data-template="${id}">
+        <span aria-hidden="true" class="service-mark">${id === 'custom' ? uiIcon('layers') : esc(label[0])}</span>
         <strong>${esc(label)}</strong>
         <span class="small-text muted">${id === 'custom' ? '任意 OpenAI 兼容地址' : esc(((state.templates || {})[id] || {}).base_url || '')}</span>
       </button>`).join('')}
@@ -3955,7 +4024,7 @@ function openProviderForm(existing) {
 
 async function saveProvider() {
   const form = readProviderForm();
-  if (!form) return;
+  if (!form || form.saving) return;
   const errors = validateProviderForm(form, form.hasSavedKey);
   if (errors.length) { form.errors = errors; renderConfig(); return; }
   const body = {
@@ -3963,17 +4032,24 @@ async function saveProvider() {
     enabled: form.enabled, models: form.models.map((m) => ({ id: m.id, name: m.name || null, context_window: m.context_window })),
   };
   if (form.api_key) body.api_key = form.api_key;
+  form.saving = true;
+  const editor = document.querySelector('#view-config .service-editor');
+  editor.inert = true;
+  editor.setAttribute('aria-busy','true');
+  editor.querySelector('[data-action="provider-save"]').textContent = '保存中…';
   try {
     const res = form.isNew
       ? await api('/api/providers', { method: 'POST', body })
       : await api(`/api/providers/${encodeURIComponent(form.id)}`, { method: 'PUT', body });
     if (res && res.key_enc) delete res.key_enc; // 密文也不进渲染进程持久态
     state.modelConfigRevision++;
-    state.providerForm = null;
-    toast('Provider 已保存', 'success');
+    if (state.providerForm === form) state.providerForm = null;
+    toast('模型服务已保存', 'success');
     await loadProviders();
     await loadModelStatus().catch(() => {});
   } catch (err) {
+    form.saving = false;
+    if (state.providerForm !== form) return;
     form.errors = [err.payload && err.payload.message ? err.payload.message : (err.message || '保存失败')];
     renderConfig();
   }
@@ -4054,7 +4130,7 @@ async function loadProviders() {
     state.providersError = err.message || '读取 provider 失败';
   }
   renderSidebar();
-  if (state.view === 'config') renderConfig();
+  if (state.view === 'config' && !state.providerForm) renderConfig();
   if (state.view === 'model') renderModel();
   if (state.view === 'chat') renderChat();
 }
@@ -4940,14 +5016,14 @@ const actions = {
       applyResponsive();
     });
     if (document.body.classList.contains('sidebar-open')) document.querySelector('#sidebar button:enabled')?.focus();
-    else document.querySelector('[data-action="toggle-sidebar"]').focus();
+    else (document.querySelector('#view-chat:not(.hidden) .sidebar-trigger') ||
+      document.querySelector('#titlebar [data-action="toggle-sidebar"]'))?.focus();
   },
   'popup-menu': (el) => {
     if (BRIDGE && BRIDGE.popupMenu) BRIDGE.popupMenu(el.dataset.menu);
     else toast('菜单仅在桌面应用内可用', 'error');
   },
   'chat-overflow': (el) => showPopover(el, [
-    { label: state.focusMode ? '退出专注' : '进入专注', action:'reading-mode', icon: icon('chat',14) },
     { label: '重命名当前会话', action: 'rename-thread', data: { id: state.threadId }, icon: icon('doc', 14) },
     { label: '删除当前会话', action: 'delete-thread', data: { id: state.threadId }, icon: icon('x', 14) },
     { label: '刷新会话', action: 'refresh-thread', icon: icon('refresh', 14) },
@@ -5383,12 +5459,14 @@ const actions = {
   'picker-select': (el) => { closePopover(); chooseGlobalModel(el.dataset.provider, el.dataset.model); },
   'provider-new': () => openProviderVendorPicker(),
   'vendor-pick': (el) => {
+    closeAllModals();
     const tpl = el.dataset.template;
     openProviderForm(null);
     const t = (state.templates || {})[tpl];
+    if (t) state.providerForm.id = tpl;
     if (tpl === 'custom') {
       state.providerForm.template = '';
-      state.providerForm.name = '自定义兼容服务';
+      state.providerForm.name = '';
       state.providerForm.base_url = '';
       state.providerForm.models = [{ id: '', name: '', context_window: null }];
     } else if (t) {
@@ -5408,13 +5486,20 @@ const actions = {
   'provider-import-env': () => importEnvProviders(),
   'provider-model-add': () => {
     readProviderForm();
+    if (state.providerForm.models.length >= 200) return;
     state.providerForm.models.push({ id: '', name: '', context_window: null });
     renderConfig();
+    const rows = document.querySelectorAll('#view-config .model-row');
+    rows[rows.length - 1]?.querySelector('input')?.focus();
   },
   'provider-model-remove': (el) => {
     readProviderForm();
-    state.providerForm.models.splice(Number(el.dataset.index), 1);
+    if (state.providerForm.models.length <= 1) return;
+    const index = Number(el.dataset.index);
+    state.providerForm.models.splice(index, 1);
     renderConfig();
+    const rows = document.querySelectorAll('#view-config .model-row');
+    rows[Math.min(index, rows.length-1)]?.querySelector('input')?.focus();
   },
   'usage-refresh': () => loadUsage(),
   'usage-toggle-calls': () => { state.usage.showCalls = !state.usage.showCalls; renderUsage(); },
@@ -5424,9 +5509,22 @@ const actions = {
   'onboarding-retry': () => { state.providersError = ''; loadProviders(); },
 };
 
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || e.isComposing || modalStack.length || popoverOpen()) return;
+  const menu = document.querySelector('.thread-menu[open]');
+  if (menu) {
+    e.stopImmediatePropagation();
+    e.preventDefault();
+    menu.open = false;
+    menu.querySelector('summary').focus();
+  }
+},true);
+
 document.addEventListener('click', (e) => {
   if (popoverOpen() && !e.target.closest('.popover') && !e.target.closest('[data-popover]')) closePopover();
   const el = e.target.closest('[data-action]');
+  const menu = document.querySelector('.thread-menu[open]');
+  if (menu && (!menu.contains(e.target) || el) && el?.dataset.action !== 'chat-overflow') menu.open = false;
   if (!el || el.disabled) return;
   const fn = actions[el.dataset.action];
   if (fn) {
@@ -5638,7 +5736,11 @@ document.addEventListener('keydown', (e) => {
       return;
     }
     if (document.body.classList.contains('sidebar-open')) { actions['toggle-sidebar'](); return; }
-    if (state.view === 'chat' && state.focusMode && document.getElementById('reading-toggle')) { toggleReading(); return; }
+    if (state.view === 'chat' && state.focusMode && document.getElementById('reading-toggle')) {
+      toggleReading();
+      document.querySelector('.thread-menu summary')?.focus({preventScroll:true});
+      return;
+    }
     if (state.view === 'chat' && state.detailsOpen && document.getElementById('details-toggle')) { toggleProjectPanel(); return; }
     if (modalStack.length) closeAllModals();
   }

@@ -134,11 +134,15 @@ STEPS = [
           return {rows, historyOpen: document.body.innerText.includes('版本')};
         })()
     """, lambda r: r["rows"] >= 3 and r["historyOpen"]),
-    ("R6-report-generate", "report", """
+    ("R6-report-generate", "report", WAIT_FOR + """
         (async () => {
           const retry = document.querySelector('[data-action="report-retry"]');
           (retry || document.querySelector('[data-action="report-generate"]')).click();
-          await new Promise(r => setTimeout(r, 9000));
+          // 报告状态与引用正文分两次返回，等两项都可见再断言。
+          await waitFor(() => {
+            const text = document.body.innerText;
+            return text.includes('已成功') && text.includes('来源：');
+          }, '报告正文和引用');
           const t = document.body.innerText;
           return {succeeded: t.includes('已成功'),
                   citations: t.includes('来源：'),

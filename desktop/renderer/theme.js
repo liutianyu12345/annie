@@ -7,7 +7,7 @@ const annieTheme = (() => {
     violet: ['鸢紫', 'FFFFFF F7F7FA FFFFFF 202128 646574 E7E7ED 6752CE 5643B6 FFFFFF 868795 F0EEFA',
       '16171D 101116 202127 F0EFF5 A5A6B3 30313B B6A7FF C9BEFF 19172D 818393 262534'],
     teal: ['松绿', 'FDFEFD EFF5F1 FFFFFF 182D2A 566C65 DFE8E4 087561 065C4C FFFFFF 75877F E5F0ED',
-      '111C19 0E1614 192823 E8F4EE A3BBB2 293B36 71DEC4 92ECD7 082720 758F85 1B2F2A'],
+      '111C19 0D1613 192823 E8F4EE A3BBB2 293B36 71DEC4 92ECD7 082720 758F85 1B302A'],
     blue: ['冰蓝', 'F7F9FD F0F4FA FFFFFF 172032 5C697F E4E9F0 245EC8 174AA9 FFFFFF 78879D E2EAF8',
       '10151E 0E131B 192130 EAF0F8 A4B1C6 293345 91BCFF B1CFFF 0C1A32 8293AC 1D2634'],
   };
@@ -21,7 +21,10 @@ const annieTheme = (() => {
     const tokens = Object.fromEntries(keys.map((key, k) => [key, '#' + values[k]]));
     const names = ['ok-text','ok-bg','warn-text','warn-bg','err-text','err-bg'];
     status[i].split(' ').forEach((value, k) => { tokens[names[k]] = '#' + value; });
-    return { ...tokens, menu: tokens.side, symbol: tokens.text, link: tokens.primary,
+    const readingPaper = dark ? '#10151E' : '#F7F9FD';
+    return { 'reading-paper': readingPaper, 'reading-ink': dark ? '#91BCFF' : '#245EC8',
+      'reading-wash': dark ? '#1C2B44' : '#DFE8FA', 'reading-halo': dark ? '#0004' : '#33569220',
+      'reading-button-text': dark ? '#10151E' : '#FFFFFF', ...tokens, menu: tokens.side, symbol: tokens.text, link: tokens.primary,
       'selected-text': tokens.text, 'panel-accent': tokens['selected-bg'],
       'disabled-bg': tokens['selected-bg'], 'disabled-text': tokens.muted,
       hover: 'color-mix(in srgb, var(--text) 6%, var(--side))',
